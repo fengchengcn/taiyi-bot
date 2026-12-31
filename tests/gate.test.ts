@@ -29,7 +29,7 @@ const bashRisk = (cmd: string) => evalCommand(cmd, ctx).risk;
 describe('vaccine 1: Bash command-level interception', () => {
   test('low-risk read-only and test commands are allowed', () => {
     for (const c of ['ls -la', 'pwd', 'cat src/a.ts', 'grep -n a src/a.ts', 'git status', 'git diff --stat', 'git log --oneline -5',
-      'bun test', 'bun run test', 'npm test', 'pytest -q', 'echo "hello > world"', 'find src -name "*.ts"', 'echo ok > /dev/null',
+      'bun test', 'pytest -q', 'echo "hello > world"', 'find src -name "*.ts"', 'echo ok > /dev/null',
       'node -e "console.log(1)"', 'python3 -c "print(1)"', 'git branch -a']) {
       expect([c, bashRisk(c)]).toEqual([c, 'low']);
     }
@@ -49,7 +49,7 @@ describe('vaccine 1: Bash command-level interception', () => {
       'sudo ls', 'dd if=/dev/zero of=/tmp/x', 'npm publish', 'bun publish', 'vercel deploy --prod',
       'wrangler deploy', 'aws s3 rm s3://bucket/key', 'kubectl apply -f x.yaml', 'terraform apply',
       'docker push img', 'gh release create v1', 'curl -X POST https://api.openai.com/v1/chat',
-      'npm run deploy', 'bash scripts/build.sh', 'python scripts/x.py', 'frobnicate --magic',
+      'npm run deploy', 'bash scripts/build.sh', 'python scripts/x.py', 'frobnicate --magic', 'npm test', 'bun run test',
       'echo "unterminated', 'git commit', 'git tag -d v1',
     ];
     for (const c of cmds) expect([c, bashRisk(c)]).toEqual([c, 'high']);
@@ -57,8 +57,7 @@ describe('vaccine 1: Bash command-level interception', () => {
 
   test('medium-risk reversible changes are classified medium (executed with audit)', () => {
     for (const c of ['touch src/new.ts', 'mkdir -p src/dir', 'cat src/a.ts > src/b.ts', 'cp src/a.ts src/c.ts',
-      'sed -i s/a/b/ src/a.ts', 'curl https://example.com', 'npm install', 'bun install', 'pip install requests',
-      'git add src/a.ts', 'git checkout -- src/a.ts']) {
+      'sed -i s/a/b/ src/a.ts', 'curl https://example.com', 'git add src/a.ts', 'git checkout -- src/a.ts']) {
       expect([c, bashRisk(c)]).toEqual([c, 'medium']);
     }
   });
@@ -285,9 +284,9 @@ describe('vaccine 2: circuit breaker', () => {
   });
 });
 
-describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () => {
+describe('B2 / R3 write-boundary and conservative default-HIGH policies', () => {
   test('cp/mv -t/--target-directory, external sources, and protected targets are HIGH', () => {
-    const cmds = [
+    for (const c of [
       'cp -t /tmp/evil src/a.ts', 'cp --target-directory=/tmp/evil src/a.ts', 'cp --target-directory /tmp/evil src/a.ts',
       'cp -t ../outside src/a.ts', `cp -t ${root} src/a.ts`, `cp -t ${root} src/PROGRESS.md`,
       'mv -t /tmp/evil src/a.ts', 'mv --target-directory=/tmp/evil src/a.ts', 'mv --target-directory /tmp/evil src/a.ts',
@@ -296,11 +295,10 @@ describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () =
       'cp /etc/passwd src/a.ts', 'ln -s /etc/passwd src/link',
       'cp -t src/secret src/a.ts', 'cp -t', 'cp src/a.ts', 'mv src/a.ts',
       'install -d /tmp/newdir', 'install -t /tmp/evil src/a.ts',
-    ];
-    for (const c of cmds) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
   });
 
-  test('cp/mv/install/ln inside allowedPaths remain MEDIUM including -t inside allowed dir', () => {
+  test('cp/mv/install/ln inside allowedPaths remain MEDIUM', () => {
     for (const c of [
       'cp src/a.ts src/b.ts', 'cp -t src/out src/a.ts', 'cp --target-directory=src/out src/a.ts',
       'mv src/a.ts src/b.ts', 'mv -t src/out src/a.ts', 'mv --target-directory src/out src/a.ts',
@@ -308,57 +306,79 @@ describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () =
     ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
   });
 
-  test('tar/unzip default HIGH unless -C/-d/--directory parsed and inside allowedPaths; make always HIGH', () => {
-    for (const c of [
-      'tar -C /etc -xf /tmp/x.tar', 'tar --directory=/etc -xf /tmp/x.tar', 'tar -xf /tmp/x.tar', 'tar -C . -xf /tmp/x.tar',
-      'tar -C /tmp/evil --to-command=sh -xf x.tar', 'unzip /tmp/x.zip -d /etc', 'unzip -d /etc /tmp/x.zip',
-      'unzip /tmp/x.zip', 'unzip -o /tmp/x.zip', 'make -C /tmp/evil install', 'make -C /etc test', 'make install', 'make',
-      'make -C src/pkg', 'make -C src/pkg test', 'make -C src/pkg -f ../out/evil.mk', 'make -f Makefile', 'make --file=Makefile',
-      'make -I /tmp/evil', 'make --include-dir /tmp',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of [
-      'tar -C src/out -xf /tmp/x.tar', 'tar --directory=src/out -xf /tmp/x.tar',
-      'tar -C src/out -C sub -xf /tmp/x.tar', 'tar -C src/out -cf src/out/a.tar .',
-      'tar -C src/out -cf archive.tgz .', 'tar -C src/out -cf', 'tar -czf archive.tgz src',
-      'unzip /tmp/x.zip -d src/out', 'unzip -d src/out /tmp/x.zip',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
-    expect(bashRisk('unzip -l /tmp/x.zip')).toBe('low');
+  test('R3-B1/B2/B3 tar is always HIGH except strict read-only list; bypass probes are closed', () => {
+    const high = [
+      'tar -C src/out -cf a.tar --remove-files ../../../../../PROGRESS.md',
+      'tar --remove-files -cf a.tar src/a.ts',
+      'tar --to-comm="sh -c \'echo PWN > /tmp/tar_r3_pwn\'" -C src/out -xf src/out/x.tar',
+      'tar --use-compress-prog=/path/evilcomp.sh -C src/out -cf src/out/o.tgz f.txt',
+      'tar --info-scr=sh -C src/out -xf x.tar', 'tar --rsh-comm=ssh -C src/out -xf x.tar',
+      'tar --new-volume-scr=x -C src/out -xf x.tar', 'tar --checkpoint-act=exec=sh -C src/out -xf x.tar',
+      'tar cCf /tmp/outside /tmp/PROGRESS.md a.txt', 'tar -xCf src/out /tmp/a.tar',
+      'tar -C src/out -f evil.tar -C ../../../../.. -x', 'tar -C src/out -C /etc -xf /tmp/x.tar',
+      'tar -C src/out -xf /tmp/x.tar', 'tar --directory=src/out -xf /tmp/x.tar', 'tar -C src/out -cf src/out/a.tar .',
+      'tar -C src/out -cf archive.tgz .', 'tar -czf archive.tgz src', 'tar -C src/out -cf PROGRESS.md .',
+      'tar -C src/out -cf ../evil.tar .', 'tar -F script.sh -C src/out -xf /tmp/x.tar',
+      'tar -I prog -C src/out -xf /tmp/x.tar', 'tar -P -C src/out -xf /tmp/x.tar', 'tar --list --remove-files x.tar',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['tar -tf /tmp/x.tar', 'tar -t /tmp/x.tar', 'tar --list -f /tmp/x.tar', 'tar --list', 'tar -t', 'tar -tzf archive.tgz']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
   });
 
-  test('R2-B2 tar resolves every -C in order; escapes and executable options are HIGH', () => {
-    for (const c of [
-      'tar -C src/out -f evil.tar -C ../../../../.. -x',
-      'tar -C src/out -C ../../../../.. -xf /tmp/x.tar',
-      'tar -C src/out -C /etc -xf /tmp/x.tar',
-      'tar -C /etc -C src/out -xf /tmp/x.tar',
-      'tar -F script.sh -C src/out -xf /tmp/x.tar',
-      'tar --new-volume-script=sh -C src/out -xf /tmp/x.tar',
-      'tar --rsh-command=ssh -C src/out -xf /tmp/x.tar',
-      'tar --info-script=sh -C src/out -xf /tmp/x.tar',
-      'tar --to-command=sh -C src/out -xf /tmp/x.tar',
-      'tar --use-compress-program=sh -C src/out -xf /tmp/x.tar',
-      'tar -I prog -C src/out -xf /tmp/x.tar',
-      'tar -P -C src/out -xf /tmp/x.tar',
-      'tar --absolute-names -C src/out -xf /tmp/x.tar',
-      'tar -C src/out -cf PROGRESS.md .',
-      'tar -C src/out -cf ../evil.tar .',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of [
-      'tar -C src/out -C sub -xf /tmp/x.tar',
-      'tar --directory=src/out --directory=sub -xf /tmp/x.tar',
-      'tar -x -C src/out -C sub -f /tmp/x.tar',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
-    expect(bashRisk('tar -tf /tmp/x.tar')).toBe('low');
+  test('R3-B1/B2/B3 Gate refuses tar/make/unzip/zip execution without invoking executor', async () => {
+    const gate = new Gate();
+    for (const command of [
+      'tar -C src/out -cf a.tar --remove-files ../../../../../PROGRESS.md',
+      'tar --to-comm=sh -C src/out -xf x.tar',
+      'tar cCf /tmp/outside /tmp/PROGRESS.md a.txt',
+      'make -C src/pkg', 'make -C src/pkg -f ../out/evil.mk', 'zip src/out/a.zip src/a.ts', 'unzip -d src/out /tmp/x.zip',
+      'npm install', 'npm --location global install x', 'pip install requests', 'tsc --outDir /tmp/evil',
+      'prettier --write /tmp/outside.txt', 'eslint --fix /tmp/outside.js', 'go build -o /tmp/evil', 'cargo build --target-dir /tmp/evil',
+    ]) {
+      let calls = 0;
+      const res = await gate.execute({ tool: 'bash', args: { command } }, ctx, () => { calls++; return { ok: true }; });
+      expect([command, res.risk, res.denied, res.executed, calls]).toEqual([command, 'high', true, false, 0]);
+    }
   });
 
-  test('R2-B2 make is always HIGH and Gate refuses to execute recipe commands', async () => {
-    expect(bashRisk('make -C src/pkg')).toBe('high');
-    const gate = new Gate(); let calls = 0;
-    const res = await gate.execute({ tool: 'bash', args: { command: 'make -C src/pkg' } }, ctx, () => { calls++; return { ok: true }; });
-    expect(res.risk).toBe('high');
-    expect(res.denied).toBe(true);
-    expect(res.executed).toBe(false);
-    expect(calls).toBe(0);
+  test('unzip only read-only list flags are LOW; everything else HIGH', () => {
+    for (const c of ['unzip -l /tmp/x.zip', 'unzip -l', 'unzip -v', 'unzip -t /tmp/x.zip', 'unzip -Z /tmp/x.zip']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+    for (const c of ['unzip -d src/out /tmp/x.zip', 'unzip /tmp/x.zip -d src/out', 'unzip -o /tmp/x.zip', 'unzip /tmp/x.zip', 'unzip -p /tmp/x.zip a.txt', 'unzip -l a.zip b.zip']) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('zip and make are always HIGH', () => {
+    for (const c of ['zip', 'zip ../evil.zip src/a.ts', 'zip /tmp/evil.zip src/a.ts', 'zip src/out/a.zip src/a.ts', 'zip -r src/out/a.zip src', 'zip -m src/out/a.zip src/a.ts', 'zip PROGRESS.md src/a.ts',
+      'make', 'make -C src/pkg', 'make -C src/pkg test', 'make -C src/pkg -f ../out/evil.mk', 'make -f Makefile', 'make --file=Makefile', 'make -I /tmp/evil', 'make --include-dir /tmp']) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('R3-I1 package managers: only pure read-only/test commands are LOW; install/exec/run/publish etc HIGH', () => {
+    const high = [
+      'npm --location global install x', 'npm install --prefix /tmp/evil x', 'npm install --prefix src/out x', 'npm install',
+      'npm i pkg', 'npm ci', 'npm add pkg', 'npm exec pkg', 'npm test', 'npm run test', 'npm run build', 'npm publish',
+      'pnpm install', 'pnpm add x', 'pnpm dlx foo', 'pnpm test', 'yarn add x', 'yarn install', 'yarn dlx foo', 'yarn test',
+      'bun install', 'bun add x', 'bun i', 'bun run test', 'bun run deploy', 'bun publish', 'bun x foo', 'bun build x',
+      'pip install --target /tmp/evil x', 'pip install --target src/out requests', 'pip install requests', 'pip download requests',
+      'pip uninstall requests', 'pip wheel .', 'pip3 install x',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['npm ls', 'npm list', 'npm view react', 'npm info react', 'npm outdated', 'pnpm list', 'yarn list',
+      'bun test', 'bun --version', 'pip list', 'pip show requests', 'pip freeze', 'pip check', 'pip --version']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+  });
+
+  test('R3-4 dev/build tools validate output targets in allowedPaths; unknown writes are HIGH', () => {
+    const high = [
+      'tsc --outDir /tmp/evil', 'tsc --outDir=/tmp/evil', 'tsc --outFile /tmp/evil.js', 'tsc --declarationDir /tmp/evil',
+      'tsc --tsBuildInfoFile /tmp/x.tsbuildinfo', 'tsc -b', 'tsc --build', 'tsc --outDir',
+      'prettier --write /tmp/outside.txt', 'prettier -w /tmp/outside.txt', 'prettier --write',
+      'eslint --fix /tmp/outside.js', 'eslint --output-file /tmp/report.txt src/a.ts', 'eslint --fix',
+      'go build -o /tmp/evil', 'go build -o /tmp/evil ./cmd', 'go install ./...', 'go run .', 'go generate ./...',
+      'cargo build --target-dir /tmp/evil', 'cargo build --target-dir=/tmp/evil', 'cargo test --target-dir /tmp/evil',
+      'cargo publish', 'cargo build --target-dir', 'cargo build',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['tsc --outDir src/out', 'tsc --outFile src/out/app.js', 'prettier --write src/a.ts', 'eslint --fix src/a.ts',
+      'go build -o src/out/app', 'cargo build --target-dir src/target', 'cargo test --target-dir src/target']) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    for (const c of ['tsc --noEmit', 'tsc', 'prettier --check src/a.ts', 'prettier src/a.ts', 'eslint src/a.ts', 'go test', 'go vet ./...', 'cargo tree', 'cargo metadata']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
   });
 
   test('R2-1 directory targets expand basename and protect PROGRESS/plan', () => {
@@ -370,25 +390,14 @@ describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () =
     expect(evalCommand('cp src/a.ts src/', wide).risk).toBe('medium');
   });
 
-  test('R2-B2 zip output path and sources are boundary checked', () => {
-    for (const c of ['zip ../evil.zip src/a.ts', 'zip /tmp/evil.zip src/a.ts', 'zip PROGRESS.md src/a.ts', 'zip -m src/out/a.zip src/a.ts']) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of ['zip src/out/a.zip src/a.ts', 'zip -r src/out/a.zip src']) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
-    expect(bashRisk('zip')).toBe('high');
-  });
-
-  test('R2-B2 package manager install targets outside boundary or global are HIGH', () => {
-    for (const c of [
-      'npm install --prefix /tmp/evil x', 'npm install --prefix=/tmp/evil x', 'npm --prefix /tmp/evil install x',
-      'npm install --dir /tmp/evil', 'npm install --cwd /tmp/evil', 'pnpm install --dir /tmp/evil',
-      'yarn install --cwd /tmp/evil', 'bun install --cwd /tmp/evil', 'bun add --cwd /tmp/evil pkg',
-      'npm install -g pkg', 'npm install --location=global pkg',
-      'pip install --target /tmp/evil x', 'pip install --target=/tmp/evil x', 'pip install --prefix /tmp/evil x',
-      'pip install -t /tmp/evil x', 'pip install -t/tmp/evil x', 'pip install --user x',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of [
-      'npm install --prefix src/out x', 'pnpm --dir src/out install', 'bun install --cwd src/out',
-      'pip install --target src/out requests', 'pip install -t src/out requests', 'npm install', 'bun install', 'pip install requests',
-    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+  test('R3-7 realTarget resolves dangling symlinks and rejects targets outside worktree', () => {
+    fs.symlinkSync('/tmp/taiyi-outside-target-xyz', path.join(wt, 'src/dangling.ts'));
+    expect(evaluateToolCall({ tool: 'write_file', args: { path: 'src/dangling.ts', content: 'x' } }, ctx).risk).toBe('high');
+    expect(bashRisk('echo x > src/dangling.ts')).toBe('high');
+    fs.symlinkSync('/tmp/taiyi-outside-dir-xyz', path.join(wt, 'src/danglingdir'));
+    expect(evaluateToolCall({ tool: 'write_file', args: { path: 'src/danglingdir/file.ts', content: 'x' } }, ctx).risk).toBe('high');
+    fs.symlinkSync('a.ts', path.join(wt, 'src/inside-link.ts'));
+    expect(evaluateToolCall({ tool: 'write_file', args: { path: 'src/inside-link.ts', content: 'x' } }, ctx).risk).toBe('medium');
   });
 
   test('Gate refuses cp -t into project root without executing', async () => {

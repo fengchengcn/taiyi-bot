@@ -187,6 +187,23 @@ describe('PiAdapter (injectable spawn, no network)', () => {
     expect(Date.now() - started).toBeLessThan(800);
   }, 2000);
 
+  test('R3-5 late timeout after result STOP causes no unhandled rejection', async () => {
+    const rejections: any[] = []; const onUnhandled = (r: any) => rejections.push(r);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const enc = new TextEncoder(); let kills = 0;
+      const spawn: SpawnFn = () => ({
+        stdout: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(JSON.stringify({ type: 'result', ok: true, result: 'done' }) + '\n')); } }),
+        stderr: '', exited: new Promise<number>(() => { /* never exits */ }), stdin: { write: () => 0, end: () => {} }, kill: () => { kills++; },
+      });
+      const res = await new PiAdapter({ spawn, timeoutMs: 20 }).run(ctx(), okGate([]));
+      expect(res.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(kills).toBe(1);
+      expect(rejections.length).toBe(0);
+    } finally { process.off('unhandledRejection', onUnhandled); }
+  }, 2000);
+
   test('R2-I3 CliAdapter timeout kills hanging process', async () => {
     let kills = 0;
     const spawn: SpawnFn = () => ({

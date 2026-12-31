@@ -41,6 +41,7 @@ function guardProc(proc: AdapterProcess, signal: AbortSignal | undefined, timeou
   const state = { killed: false, timedOut: false }; let timer: any;
   const stop = () => { if (state.killed) return; state.killed = true; endProc(proc); try { proc.kill?.(); } catch { /* ignore */ } };
   const timeoutPromise = new Promise<never>((_, reject) => { timer = setTimeout(() => { state.timedOut = true; stop(); reject(new Error('timeout')); }, Math.max(1, timeoutMs)); });
+  timeoutPromise.catch(() => { /* prevent late unhandled rejection after STOP/exit */ });
   const onAbort = () => stop();
   signal?.addEventListener('abort', onAbort, { once: true });
   return { state, timeoutPromise, cleanup: (exited: boolean) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); if (exited) endProc(proc); else stop(); } }; }

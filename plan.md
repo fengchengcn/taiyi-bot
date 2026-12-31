@@ -40,10 +40,10 @@
 - 2026-12-31 · 闸门策略：放弃逐 flag 白名单，改为 shell 语法预检 + 默认 HIGH + 极窄只读白名单 + 可信 PATH + 测试运行器配置全树检测（`72ca152`、`8e3d360`、`33e3602`、`4822c42`）。
 - 2026-12-31 · 八轮独立只读核验记录与证据：`docs/reports/M4-verify.md`；实现与修复报告：`.handoff/runs/M1*.md`。
 
-## 当前审核分支任务
+## 整改与后续验证
 
 [整改与验证记录](docs/reports/codex-remediation.md) · [行数裁决后的复验输出](.handoff/runs/T-09-line-budget.md)
 
-[已观测] 裁决后复验通过。源码 1,983 / 2,000 行，Bun 测试 155 通过、0 失败，类型检查通过。T-09 待 Coordinator 最终合并评审。
+[已观测] 裁决后复验通过。源码 1,983 / 2,000 行，Bun 测试 155 通过、0 失败，类型检查通过。最终合并评审复跑结果一致，支持范围内准予合并。T-09 保留尚待验证的项目。
 
 - [ ] T-09 · 审核整改与独立复验 · allowed=src/**,tests/**,README.md,docs/** · verify=bun test

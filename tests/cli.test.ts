@@ -1,0 +1,134 @@
+import { describe, expect, test, beforeEach, afterEach } from 'bun:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { main } from '../src/index.ts';
+import { runCmd, acquireLock } from '../src/core/worktree.ts';
+import { EMPTY_PROGRESS } from '../src/doc/templates.ts';
+import { parsePlan, parseProgress } from '../src/doc/parser.ts';
+
+let dir: string;
+const sh = (cmd: string[], cwd = dir) => { const r = runCmd(cmd, { cwd }); if (r.code !== 0) throw new Error(r.stderr); return r; };
+async function run(argv: string[]): Promise<{ code: number; logs: string[]; errors: string[] }> {
+  const logs: string[] = [], errors: string[] = [];
+  const ol = console.log, oe = console.error;
+  console.log = (...a: any[]) => { logs.push(a.map(String).join(' ')); };
+  console.error = (...a: any[]) => { errors.push(a.map(String).join(' ')); };
+  try { const code = await main(argv); return { code, logs, errors }; }
+  finally { console.log = ol; console.error = oe; }
+}
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taiyi-cli-')); });
+afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+describe('CLI', () => {
+  test('--help prints usage and commands', async () => {
+    const r = await run(['--help']);
+    expect(r.code).toBe(0);
+    expect(r.logs.join('\n')).toContain('taiyi-bot');
+    expect(r.logs.join('\n')).toContain('init');
+    expect(r.logs.join('\n')).toContain('run');
+    expect(r.logs.join('\n')).toContain('--mock');
+  });
+
+  test('init scaffolds plan/PROGRESS/templates/.handoff and is idempotent', async () => {
+    await run(['--dir', dir, 'init']);
+    for (const f of ['plan.md', 'PROGRESS.md', '.worktreeinclude', 'setup.local.sh', 'init.sh', '.handoff/runs', '.handoff/locks', '.handoff/worktrees']) {
+      expect(fs.existsSync(path.join(dir, f))).toBe(true);
+    }
+    expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].id).toBe('T-01');
+    expect(parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).constraints.length).toBe(1);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), 'custom');
+    const r2 = await run(['--dir', dir, 'init']);
+    expect(r2.code).toBe(0);
+    expect(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).toBe('custom');
+  });
+
+  test('status --json reports git/progress/tasks/locks', async () => {
+    await run(['--dir', dir, 'init']);
+    const r = await run(['--dir', dir, 'status', '--json']);
+    expect(r.code).toBe(0);
+    const s = JSON.parse(r.logs.join('\n'));
+    expect(s.git.isRepo).toBe(true);
+    expect(s.git.head === '' || s.git.head.length === 7).toBe(true);
+    expect(s.level).toBe('safe');
+    expect(s.plan.tasks.length).toBe(1);
+    expect(s.locks).toEqual([]);
+  });
+
+  test('plan prints task envelopes and static partitioning waves', async () => {
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.ts · verify=true\n- [ ] T-02 · b · allowed=src/b.ts · verify=true\n- [ ] T-03 · c · allowed=src/a.ts · verify=true\n`);
+    const r = await run(['--dir', dir, 'plan', '--json']);
+    expect(r.code).toBe(0);
+    const p = JSON.parse(r.logs.join('\n'));
+    expect(p.waves.length).toBe(2);
+    expect(p.waves[0].map((e: any) => e.id).sort()).toEqual(['T-01', 'T-02']);
+    expect(p.waves[1].map((e: any) => e.id)).toEqual(['T-03']);
+    const r2 = await run(['--dir', dir, 'plan']);
+    expect(r2.logs.join('\n')).toContain('批次 1');
+    expect(r2.logs.join('\n')).toContain('T-01');
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a\n- [ ] T-01 · dup\n`);
+    expect((await run(['--dir', dir, 'plan'])).code).toBe(1);
+  });
+
+  test('run --mock --script drives full six-step flow; verify and archive work', async () => {
+    sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
+    fs.writeFileSync(path.join(dir, '.gitignore'), '.handoff/worktrees/\n.handoff/locks/\n');
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# CLI Demo\n\n## 任务\n\n- [ ] T-01 · 写 A · allowed=src/a.txt · verify=test -f src/a.txt\n- [ ] T-02 · 写 B · allowed=src/b.txt · verify=test -f src/b.txt\n\n## 关键决定\n\n- 暂无\n`);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
+    const scriptPath = path.join(dir, 'mock-script.json');
+    fs.writeFileSync(scriptPath, JSON.stringify({
+      'T-01': [{ write: { path: 'src/a.txt', content: 'a' } }],
+      'T-02': [{ write: { path: 'src/b.txt', content: 'b' } }],
+    }));
+    const r = await run(['--dir', dir, 'run', '--mock', '--script', scriptPath, '--summary', 'CLI 端到端']);
+    expect(r.code).toBe(0);
+    const out = r.logs.join('\n');
+    expect(out).toContain('locate → reconcile → plan → execute → verify → handoff');
+    expect(out).toContain('T-01 verified ✓');
+    expect(out).toContain('T-02 verified ✓');
+    expect(out).toContain('终止谓词：通过 ✓');
+    expect(out).toContain('冷启动上下文');
+    expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks.every((t) => t.checked)).toBe(true);
+    const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
+    expect(doc.handoff.when).toContain('CLI 端到端');
+    expect(doc.evidence.length).toBe(2);
+    expect(fs.existsSync(path.join(dir, '.handoff/runs/T-01.md'))).toBe(true);
+    const v = await run(['--dir', dir, 'verify', '--json']);
+    expect(v.code).toBe(0);
+    expect(JSON.parse(v.logs.join('\n')).ok).toBe(true);
+    const vt = await run(['--dir', dir, 'verify', '--task', 'T-01']);
+    expect(vt.code).toBe(0);
+    expect(vt.logs.join('\n')).toContain('rc=0');
+    const a = await run(['--dir', dir, 'archive', '--phase', 'Phase 1', '--summary', '首阶段']);
+    expect(a.code).toBe(0);
+    expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(true);
+    expect(parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).evidence.length).toBe(0);
+  });
+
+  test('run exits 2 when a live job lock prevents re-entry', async () => {
+    sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
+    acquireLock(dir, 'T-01', { pid: process.pid });
+    const r = await run(['--dir', dir, 'run', '--mock']);
+    expect(r.code).toBe(2);
+    expect(r.logs.join('\n')).toContain('严禁重复拉起');
+  });
+
+  test('tui command prints one snapshot in non-TTY and exits 0', () => {
+    sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
+    const entry = path.resolve(import.meta.dir, '..', 'src', 'index.ts');
+    const proc = Bun.spawnSync(['bun', entry, '--dir', dir, 'tui', '--mock'], { cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe' });
+    const out = new TextDecoder().decode(proc.stdout);
+    expect(proc.exitCode).toBe(0);
+    expect(out).toContain('taiyi-bot |');
+    expect(out).toContain('任务与 Worker');
+    expect(out).toContain('[交接首屏视图]');
+    expect(out).toContain('/plan  /run  /verify  /archive  /status');
+  });
+});

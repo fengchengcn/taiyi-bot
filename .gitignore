@@ -3,3 +3,5 @@ dist/
 .handoff/worktrees/
 .handoff/locks/
 *.log
+
+.handoff/tokens.json

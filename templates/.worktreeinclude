@@ -1,0 +1,7 @@
+# Worktree 引导清单：每行一个未追踪路径，支持目录与通配符
+# 以 `copy:` 前缀表示拷贝，其余默认软链（目录用 copy:）
+.env
+.env.local
+.env.*
+copy:node_modules
+copy:.cache

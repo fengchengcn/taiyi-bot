@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parsePlan, parseProgress, readFirstNLines, estimateTokens, validateProgress, validatePlan, renderEvidenceLine } from '../src/doc/parser.ts';
-import { applyProgressPatch, writeProgress, writePlanPatch, archivePhase, waterLevel, validateReadback, renderProgress, writeTextAtomic } from '../src/doc/writer.ts';
+import { applyProgressPatch, writeProgress, writePlanPatch, archivePhase, waterLevel, validateReadback, renderProgress, writeTextAtomic, applyProgressPatchAuto } from '../src/doc/writer.ts';
 import { defaultPlanTemplate, EMPTY_PROGRESS } from '../src/doc/templates.ts';
 
 let dir: string;
@@ -128,6 +128,40 @@ describe('progress writer', () => {
     expect(plan.tasks[1].allowed).toEqual(['src/b.ts']);
   });
 
+  test('I1 full task envelope metadata survives check/uncheck round-trip', () => {
+    const full = '- [ ] T-01 · 写全字段 · allowed=src/**,tests/** · forbidden=docs/** · verify=bun test · budget=5 · timeout=60 · rollback=删除worktree · shared=src/c.ts · stop=测试通过 · priority=high';
+    setupProject(`# Demo\n\n## 任务\n\n${full}\n`);
+    const before = parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0];
+    expect(before.budget).toBe(5);
+    expect(before.timeout).toBe(60);
+    expect(before.rollback).toBe('删除worktree');
+    expect(before.meta.shared).toBe('src/c.ts');
+    expect(before.meta.stop).toBe('测试通过');
+    expect(before.meta.priority).toBe('high');
+    expect(writePlanPatch(dir, { check: [{ id: 'T-01', evidenceRef: '.handoff/runs/T-01.md' }] }).ok).toBe(true);
+    const checkedText = fs.readFileSync(path.join(dir, 'plan.md'), 'utf8');
+    const line = checkedText.split('\n').find((l) => l.includes('T-01'))!;
+    for (const piece of ['allowed=src/**,tests/**', 'forbidden=docs/**', 'verify=bun test', 'budget=5', 'timeout=60', 'rollback=删除worktree', 'shared=src/c.ts', 'stop=测试通过', 'priority=high', 'evidence=.handoff/runs/T-01.md']) expect(line).toContain(piece);
+    const after = parsePlan(checkedText).tasks[0];
+    expect(after.checked).toBe(true);
+    expect(after.budget).toBe(5);
+    expect(after.timeout).toBe(60);
+    expect(after.rollback).toBe('删除worktree');
+    expect(after.meta.shared).toBe('src/c.ts');
+    expect(after.meta.stop).toBe('测试通过');
+    expect(after.meta.priority).toBe('high');
+    expect(after.meta.evidence).toBe('.handoff/runs/T-01.md');
+    expect(writePlanPatch(dir, { uncheck: ['T-01'] }).ok).toBe(true);
+    const unchecked = parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0];
+    expect(unchecked.checked).toBe(false);
+    expect(unchecked.meta.evidence).toBeUndefined();
+    expect(unchecked.budget).toBe(5);
+    expect(unchecked.timeout).toBe(60);
+    expect(unchecked.rollback).toBe('删除worktree');
+    expect(unchecked.meta.shared).toBe('src/c.ts');
+    expect(unchecked.meta.stop).toBe('测试通过');
+  });
+
   test('water line: <=80 safe, 81-100 yellow warning, >100 red refuses write', () => {
     expect(waterLevel(80)).toBe('safe');
     expect(waterLevel(81)).toBe('yellow');
@@ -139,8 +173,12 @@ describe('progress writer', () => {
     const yellowRows = 81 - base + 5;
     const y = writeProgress(dir, { addActive: mk(yellowRows) }, { knownTaskIds: [] });
     expect(y.level).toBe('yellow');
-    expect(y.ok).toBe(true);
+    expect(y.ok).toBe(false);
+    expect(y.errors.some((e) => e.includes('活跃项超过 15 条'))).toBe(true);
     expect(y.warnings.length).toBe(1);
+    const okRows = writeProgress(dir, { addActive: mk(15) }, { knownTaskIds: [] });
+    expect(okRows.ok).toBe(true);
+    expect(okRows.level).toBe('safe');
     const redRows = 101 - base + 5;
     const before = fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8');
     const red = writeProgress(dir, { addActive: mk(redRows) }, { knownTaskIds: [] });
@@ -190,6 +228,32 @@ describe('archive compression', () => {
     const res2 = archivePhase(dir, { phase: 'Phase 2', summary: 'second' });
     expect(fs.existsSync(path.join(dir, 'docs/archive/phase-2.md'))).toBe(true);
     expect(res2.ok).toBe(true);
+  });
+
+  test('S5 applyProgressPatchAuto validates and auto-archives red-line PROGRESS before writing patch', () => {
+    const n = 90;
+    const tasks = Array.from({ length: n }, (_, i) => `- [ ] T-${String(i + 1).padStart(2, '0')} · task ${i + 1} · allowed=src/** · verify=true`).join('\n');
+    setupProject(`# Demo\n\n## 任务\n\n${tasks}\n`);
+    const rows = Array.from({ length: n }, (_, i) => `| T-${String(i + 1).padStart(2, '0')} | 进行中 | w | d |`).join('\n');
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS.replace('| :--- | :--- | :--- | :--- |', `| :--- | :--- | :--- | :--- |\n${rows}`));
+    const res = applyProgressPatchAuto(dir, { addActive: [{ id: 'T-01', status: '阻塞', owner: 'w', detail: 'blocked' }] }, { summary: '补丁持久化' });
+    expect(res.ok).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(true);
+    const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
+    expect(doc.active.find((a) => a.id === 'T-01')?.status).toBe('阻塞');
+    expect(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8').split('\n').length - 1).toBeLessThanOrEqual(100);
+  });
+
+  test('S5 archivePhase validates slimmed PROGRESS via writeProgressDoc and refuses invalid leftovers', () => {
+    setupProject();
+    const active = Array.from({ length: 20 }, (_, i) => ({ id: `T-${String(i + 1).padStart(2, '0')}`, status: '进行中', owner: 'w', detail: 'd' }));
+    const doc = { ...parseProgress(EMPTY_PROGRESS), active };
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), renderProgress(doc));
+    const res = archivePhase(dir, { phase: 'Bad', summary: 'bad', acceptedTasks: ['T-01'] });
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('活跃项超过 15 条'))).toBe(true);
+    expect(parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).active.length).toBe(20);
+    expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(false);
   });
 
   test('validateReadback checks four questions and HEAD version', () => {

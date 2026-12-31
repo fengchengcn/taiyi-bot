@@ -137,9 +137,24 @@ describe('PID locks (re-entry prevention)', () => {
     expect(res.stale).toBe(true);
     const forced = acquireLock(dir, 'T-02', { pid: process.pid, force: true });
     expect(forced.ok).toBe(true);
+    expect(forced.lock?.pid).toBe(process.pid);
+    expect(readLock(dir, 'T-02')?.pid).toBe(process.pid);
     expect(listLocks(dir).length).toBe(1);
     expect(listLocks(dir)[0].alive).toBe(true);
+    // lock is created atomically (no temp files left behind)
+    expect(fs.readdirSync(path.join(dir, '.handoff/locks')).filter((f) => f !== 'T-02.lock')).toEqual([]);
   });
+
+  test('S7 concurrent lock acquisition from two processes is atomic: exactly one wins', async () => {
+    const entry = path.resolve(import.meta.dir, '..', 'src', 'core', 'worktree.ts');
+    const script = path.join(dir, 'race.ts');
+    fs.writeFileSync(script, `import { acquireLock } from ${JSON.stringify(entry)};\nconst r = acquireLock(${JSON.stringify(dir)}, 'T-05', { pid: process.pid });\nconsole.log(r.ok ? 'OK' : 'FAIL');\nawait new Promise((res) => setTimeout(res, 400));\n`);
+    const p1 = Bun.spawn(['bun', script], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
+    const p2 = Bun.spawn(['bun', script], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
+    const [o1, o2] = await Promise.all([new Response(p1.stdout).text(), new Response(p2.stdout).text()]);
+    await Promise.all([p1.exited, p2.exited]);
+    expect([o1.trim(), o2.trim()].sort()).toEqual(['FAIL', 'OK']);
+  }, 8000);
 });
 
 describe('drift detection', () => {

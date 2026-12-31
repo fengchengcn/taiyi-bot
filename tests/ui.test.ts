@@ -5,8 +5,9 @@ import * as path from 'node:path';
 import {
   createAppState, refreshState, renderApp, applyTokens, runTui, statusIcon, clipDisplay, wrapDisplay,
 } from '../src/ui/App.ts';
-import { parsePlan } from '../src/doc/parser.ts';
+import { parsePlan, parseProgress } from '../src/doc/parser.ts';
 import { EMPTY_PROGRESS } from '../src/doc/templates.ts';
+import { renderProgress } from '../src/doc/writer.ts';
 import { runCmd, acquireLock, lockPath } from '../src/core/worktree.ts';
 
 let dir: string;
@@ -137,7 +138,20 @@ describe('TUI state and pure rendering', () => {
     expect(code).toBe(0);
     expect(output).toContain('taiyi-bot |');
     expect(output).toContain('任务与 Worker');
-    expect(output).toContain('/plan  /run  /verify  /archive  /status');
+    expect(output).toContain('/plan  /run  /verify  /archive  /approve  /status');
+  });
+
+  test('S4 refreshState runs drift detection, persists downgrade via validation, and displays it', () => {
+    const old = renderProgress({ ...parseProgress(EMPTY_PROGRESS), evidence: [{ taskId: 'T-01', tag: '[已观测]', commit: 'deadbee', time: '2026-12-31 10:00', author: 'Worker-1', path: '.handoff/runs/T-01.md', summary: 'old' }] });
+    initRepo(plan, old);
+    const s = createAppState(dir);
+    expect(s.message).toContain('漂移降级');
+    expect(s.message).toContain('待重新验证');
+    expect(s.progressText).toContain('[待重新验证 · 代码已变更');
+    expect(renderApp(s, { width: 100, height: 30 })).toContain('[待重新验证 · 代码已变更');
+    const saved = fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8');
+    expect(saved).toContain('[待重新验证 · 代码已变更');
+    expect(parseProgress(saved).evidence[0].stale).toBe(true);
   });
 
   test('refreshState preserves selection, tab, logs and pending approval', () => {

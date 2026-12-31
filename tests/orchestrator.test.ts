@@ -90,7 +90,7 @@ describe('reconcile: locks, drift, conflicts', () => {
     const rec2 = reconcile(dir);
     expect(rec2.staleLocks.length).toBe(1);
     expect(rec2.staleLocks[0].status).toBe('[异常退出 · 待核查]');
-    expect(rec2.ok).toBe(false); // liveLocks 0 but stale lock is not live -> ok? see below
+    expect(rec2.ok).toBe(false);
   });
 
   test('artifact/doc conflict keeps dual provenance and blocks flow', async () => {
@@ -516,7 +516,13 @@ describe('verifier role, self-approval ban, conflicts', () => {
       evidenceRef: '.handoff/runs/T-01.md', verification: { code: 0, stdout: 'ok', stderr: '' }, verificationCommand: 'true',
       tokens: { input: 0, output: 0 }, toolCalls: 0, durationMs: 0, ...over,
     });
+    fs.mkdirSync(path.join(dir, '.handoff/runs'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), '# Run Report: T-01\n');
     expect(terminationPredicate(plan, [mk({})], 'abc1234').done).toBe(true);
+    fs.rmSync(path.join(dir, '.handoff/runs/T-01.md'));
+    expect(terminationPredicate(plan, [mk({})], 'abc1234').done).toBe(false);
+    expect(terminationPredicate(plan, [mk({})], 'abc1234').reasons.some((r) => r.includes('证据文件不存在'))).toBe(true);
+    fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), '# Run Report: T-01\n');
     expect(terminationPredicate(plan, [mk({ verified: false })], 'abc1234').done).toBe(false);
     expect(terminationPredicate(plan, [mk({ verification: { code: 1, stdout: '', stderr: '' } })], 'abc1234').done).toBe(false);
     expect(terminationPredicate(plan, [mk({ evidenceRef: '' })], 'abc1234').done).toBe(false);
@@ -580,6 +586,166 @@ describe('locks & baseline in execute', () => {
     const res = await runFlow(dir, { adapter: new MockAdapter() });
     expect(res.ok).toBe(true);
     expect(fs.lstatSync(path.join(dir, '.handoff/worktrees/T-01/.env')).isSymbolicLink()).toBe(true);
+  });
+});
+
+describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S8 dependency skip', () => {
+  test('B1 high-risk verificationCommand requires approval: n blocks execution and never marks verified', async () => {
+    initRepo({
+      'plan.md': makePlan([T('T-01', '高危验收', 'allowed=src/** · verify=rm -f keep.txt')]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+      'keep.txt': 'keep',
+    });
+    const adapter = new MockAdapter({ script: { 'T-01': [{ write: { path: 'src/a.txt', content: 'x' } }] } });
+    const prompts: any[] = [];
+    const res = await runFlow(dir, { adapter, approvalHandler: (req) => { prompts.push(req); return { decision: 'n', reason: '禁止删除' }; } });
+    const o = res.outcomes[0];
+    expect(res.ok).toBe(false);
+    expect(prompts.length).toBe(1);
+    expect(prompts[0].message).toContain('rm -f keep.txt');
+    expect(o.verified).toBe(false);
+    expect(o.status).toBe('failed');
+    expect(o.reason).toContain('禁止删除');
+    expect(o.verification?.code).toBe(126);
+    expect(fs.readFileSync(path.join(dir, '.handoff/worktrees/T-01/keep.txt'), 'utf8')).toBe('keep');
+    expect(o.audits?.some((a) => a.risk === 'high' && a.action === 'denied')).toBe(true);
+    const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
+    expect(doc.evidence.length).toBe(0);
+    expect(doc.active.some((a) => a.id === 'T-01' && a.status === '失败')).toBe(true);
+    expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].checked).toBe(false);
+  });
+
+  test('B1 high-risk verificationCommand without approval channel is denied and not verified', async () => {
+    initRepo({
+      'plan.md': makePlan([T('T-01', '高危验收', 'allowed=src/** · verify=rm -f keep.txt')]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+      'keep.txt': 'keep',
+    });
+    const res = await runFlow(dir, { adapter: new MockAdapter() });
+    const o = res.outcomes[0];
+    expect(o.verified).toBe(false);
+    expect(o.reason).toContain('无人工审批通道');
+    expect(fs.readFileSync(path.join(dir, '.handoff/worktrees/T-01/keep.txt'), 'utf8')).toBe('keep');
+    expect(res.ok).toBe(false);
+  });
+
+  test('B1 approved high-risk verificationCommand executes once and can verify', async () => {
+    initRepo({
+      'plan.md': makePlan([T('T-01', '高危验收', 'allowed=src/** · verify=rm -f keep.txt')]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+      'keep.txt': 'keep',
+    });
+    let prompts = 0;
+    const res = await runFlow(dir, { adapter: new MockAdapter(), approvalHandler: () => { prompts++; return 'y'; } });
+    expect(prompts).toBe(1);
+    expect(res.ok).toBe(true);
+    expect(res.outcomes[0].verified).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/keep.txt'))).toBe(false);
+  });
+
+  test('B1 MEDIUM verification command executes with audit recorded in outcome and pending batch file', async () => {
+    initRepo({
+      'plan.md': makePlan([T('T-01', '中危验收', 'allowed=src/** · verify=touch src/mark.txt && test -f src/mark.txt')]),
+      'PROGRESS.md': EMPTY_PROGRESS, 'src/keep.txt': 'k',
+    });
+    const res = await runFlow(dir, { adapter: new MockAdapter() });
+    expect(res.ok).toBe(true);
+    const o = res.outcomes[0];
+    expect(o.verified).toBe(true);
+    expect(o.audits?.some((a) => a.risk === 'medium' && a.action === 'executed' && a.summary.includes('touch src/mark.txt'))).toBe(true);
+    expect(res.mediumAudits?.length).toBe(1);
+    expect(fs.existsSync(path.join(dir, '.handoff/audits/medium.json'))).toBe(true);
+  });
+
+  test('I2 parsePlan keeps unset budget/timeout undefined; planEnvelopes falls back to defaults and clamps maxToolCalls to 15', () => {
+    const plan = parsePlan(makePlan([
+      T('T-01', '默认', 'allowed=src/a.ts · verify=true'),
+      T('T-02', '显式', 'allowed=src/b.ts · verify=true · budget=5 · timeout=60'),
+      T('T-03', '超限', 'allowed=src/c.ts · verify=true · budget=99'),
+    ]));
+    expect(plan.tasks[0].budget).toBeUndefined();
+    expect(plan.tasks[0].timeout).toBeUndefined();
+    expect(plan.tasks[1].budget).toBe(5);
+    expect(plan.tasks[1].timeout).toBe(60);
+    const envs = planEnvelopes(plan, { defaults: { maxToolCalls: 3, timeoutSeconds: 42 } });
+    expect(envs[0].budget).toEqual({ maxToolCalls: 3, timeoutSeconds: 42 });
+    expect(envs[1].budget).toEqual({ maxToolCalls: 5, timeoutSeconds: 60 });
+    expect(envs[2].budget.maxToolCalls).toBe(15);
+    expect(envs[2].budget.timeoutSeconds).toBe(42);
+    const clamped = planEnvelopes(plan, { defaults: { maxToolCalls: 99, timeoutSeconds: 10 } });
+    expect(clamped[0].budget).toEqual({ maxToolCalls: 15, timeoutSeconds: 10 });
+  });
+
+  test('I2 runFlow applies .taiyi-bot.json budget defaults to tasks without explicit budget', async () => {
+    initRepo({
+      'plan.md': makePlan([T('T-01', '配置预算', 'allowed=src/** · verify=true')]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+      '.taiyi-bot.json': JSON.stringify({ budget: { maxToolCalls: 1, timeoutSeconds: 30 } }),
+    });
+    const adapter = new MockAdapter({ script: { 'T-01': [
+      { write: { path: 'src/1.txt', content: '1' } }, { write: { path: 'src/2.txt', content: '2' } },
+    ] } });
+    const res = await runFlow(dir, { adapter });
+    const o = res.outcomes[0];
+    expect(o.envelope.budget).toEqual({ maxToolCalls: 1, timeoutSeconds: 30 });
+    expect(o.status).toBe('budget_exhausted');
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/1.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/2.txt'))).toBe(false);
+  });
+
+  test('S6 terminationPredicate checks evidence file existence and version for already-checked tasks', () => {
+    const plan = parsePlan(makePlan([`- [x] T-01 · done · allowed=src/a.txt · verify=true · evidence=.handoff/runs/T-01.md`]));
+    fs.mkdirSync(path.join(dir, '.handoff/runs'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), 'ok');
+    const good = renderProgress({ ...parseProgress(EMPTY_PROGRESS), evidence: [{ taskId: 'T-01', tag: '[已观测]', commit: 'abc1234', time: 't', author: 'a', path: '.handoff/runs/T-01.md', summary: 's' }] });
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), good);
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).done).toBe(true);
+    expect(terminationPredicate(plan, [], 'other12', undefined, dir).reasons.some((r) => r.includes('证据版本'))).toBe(true);
+    fs.rmSync(path.join(dir, '.handoff/runs/T-01.md'));
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('证据文件不存在'))).toBe(true);
+    fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), 'ok');
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('缺少可追溯证据记录'))).toBe(true);
+  });
+
+  test('S8 dependent task is skipped and marked blocked when prerequisite fails', async () => {
+    initRepo({
+      'plan.md': makePlan([
+        T('T-01', '前置', 'allowed=src/a.txt · verify=test -f src/a.txt'),
+        T('T-02', '后继', 'allowed=src/b.txt · verify=test -f src/b.txt · deps=T-01'),
+      ]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+    });
+    let ran = 0;
+    const adapter: WorkerAdapter = { name: 'spy', run: async (ctx) => { ran++; return { ok: true, summary: 'noop', tokens: { input: 1, output: 1 }, toolCalls: 0 }; } };
+    const res = await runFlow(dir, { adapter });
+    const o1 = res.outcomes.find((o) => o.taskId === 'T-01')!, o2 = res.outcomes.find((o) => o.taskId === 'T-02')!;
+    expect(o1.status).toBe('failed');
+    expect(o2.status).toBe('blocked');
+    expect(o2.reason).toContain('依赖任务未 verified：T-01');
+    expect(o2.toolCalls).toBe(0);
+    expect(ran).toBe(1);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-02'))).toBe(false);
+    expect(res.ok).toBe(false);
+    const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
+    expect(doc.active.some((a) => a.id === 'T-02' && a.status === '阻塞')).toBe(true);
+  });
+
+  test('S8 dependent task runs and verifies when prerequisite succeeds', async () => {
+    initRepo({
+      'plan.md': makePlan([
+        T('T-01', '前置', 'allowed=src/a.txt · verify=test -f src/a.txt'),
+        T('T-02', '后继', 'allowed=src/b.txt · verify=test -f src/b.txt · deps=T-01'),
+      ]),
+      'PROGRESS.md': EMPTY_PROGRESS,
+    });
+    const adapter = new MockAdapter({ script: {
+      'T-01': [{ write: { path: 'src/a.txt', content: 'a' } }], 'T-02': [{ write: { path: 'src/b.txt', content: 'b' } }],
+    } });
+    const res = await runFlow(dir, { adapter });
+    expect(res.ok).toBe(true);
+    expect(res.waves.length).toBe(2);
+    expect(res.outcomes.every((o) => o.verified)).toBe(true);
   });
 });
 

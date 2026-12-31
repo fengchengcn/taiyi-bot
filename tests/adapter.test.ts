@@ -23,6 +23,20 @@ const okGate = (log: any[]): WorkerHandlers => ({
 const fakeSpawn = (stdout: string, code = 0, stderr = '', calls: any[] = []): SpawnFn => (cmd, opts) => {
   calls.push({ cmd, opts }); return { code, stdout, stderr };
 };
+function streamProcess(onLine?: (msg: any, push: (o: any) => void, close: (code?: number) => void) => void) {
+  const enc = new TextEncoder(), writes: any[] = [], calls: any[] = [];
+  let push!: (o: any) => void, close!: (code?: number) => void, controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stdout = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+  const exited = new Promise<number>((resolve) => { close = (code = 0) => { try { controller.close(); } catch { /* closed */ } resolve(code); }; });
+  push = (o) => controller.enqueue(enc.encode((typeof o === 'string' ? o : JSON.stringify(o)) + '\n'));
+  const spawn: SpawnFn = (cmd, opts) => {
+    calls.push({ cmd, opts });
+    return { stdout, stderr: '', exited, stdin: { write: (data: string) => {
+      const parsed = data.trim(); if (!parsed) return 0;
+      const msg = JSON.parse(parsed); writes.push(msg); onLine?.(msg, push, close); return data.length; }, end: () => { close(0); } } };
+  };
+  return { spawn, writes, push, close, calls };
+}
 
 describe('MockAdapter', () => {
   test('runs deterministic scripted writes/bash and reports tokens', async () => {
@@ -56,23 +70,67 @@ describe('MockAdapter', () => {
 
 describe('PiAdapter (injectable spawn, no network)', () => {
   test('parses streamed JSON events and executes tool calls through handlers', async () => {
-    const log: any[] = []; const calls: any[] = [];
-    const stdout = [
-      JSON.stringify({ type: 'text', text: 'thinking' }),
-      JSON.stringify({ type: 'tool_call', tool: 'write_file', args: { path: 'src/a.ts', content: 'hi' } }),
-      JSON.stringify({ type: 'token', usage: { input_tokens: 10, output_tokens: 5 } }),
-      JSON.stringify({ type: 'result', ok: true, result: 'done', usage: { input_tokens: 100, output_tokens: 50 } }),
-    ].join('\n');
-    const adapter = new PiAdapter({ command: ['fake-pi', '--mode', 'rpc'], model: 'pi-mini', spawn: fakeSpawn(stdout, 0, '', calls) });
+    const log: any[] = [];
+    const proc = streamProcess((msg, push, close) => {
+      if (msg.method === 'run') {
+        push({ type: 'text', text: 'thinking' });
+        push({ type: 'tool_call', tool: 'write_file', args: { path: 'src/a.ts', content: 'hi' }, id: 'c1' });
+        push({ type: 'token', usage: { input_tokens: 10, output_tokens: 5 } });
+      }
+      if (msg.method === 'tool_result') { push({ type: 'result', ok: true, result: 'done', usage: { input_tokens: 100, output_tokens: 50 } }); close(0); }
+    });
+    const adapter = new PiAdapter({ command: ['fake-pi', '--mode', 'rpc'], model: 'pi-mini', spawn: proc.spawn });
     const res = await adapter.run(ctx(), okGate(log));
-    expect(calls[0].cmd).toEqual(['fake-pi', '--mode', 'rpc', '--model', 'pi-mini']);
-    expect(JSON.parse(calls[0].opts.stdin.trim()).method).toBe('run');
+    expect(proc.calls[0].cmd).toEqual(['fake-pi', '--mode', 'rpc', '--model', 'pi-mini']);
+    expect(proc.writes[0].method).toBe('run');
+    expect(proc.writes[0].params).toMatchObject({ taskId: 'T-01', model: 'pi-mini', prompt: 'do the task' });
+    expect(proc.writes[1]).toEqual({ jsonrpc: '2.0', id: 'c1', method: 'tool_result', params: { ok: true, output: 'ok' } });
     expect(res.ok).toBe(true);
     expect(res.summary).toBe('done');
     expect(res.tokens).toEqual({ input: 100, output: 50, model: 'pi-mini' });
     expect(res.toolCalls).toBe(1);
     expect(log[0].tool).toBe('write_file');
   });
+
+  test('long-lived RPC process: streams lines and waits for tool_result writeback before result/exit', async () => {
+    const order: string[] = []; let closed = false;
+    const proc = streamProcess((msg, push, close) => {
+      if (msg.method === 'run') {
+        order.push('run-received');
+        push({ type: 'text', text: 'start' });
+        push({ type: 'tool_call', id: 'c1', tool: 'bash', args: { command: 'ls' } });
+      }
+      if (msg.method === 'tool_result') {
+        order.push(`tool_result:${msg.id}:${msg.params.ok}:${msg.params.output}`);
+        push({ type: 'result', ok: true, result: 'finished', usage: { input_tokens: 7, output_tokens: 3 } });
+        closed = true; close(0);
+      }
+    });
+    const adapter = new PiAdapter({ spawn: proc.spawn });
+    const handlers: WorkerHandlers = {
+      callTool: async (call) => { order.push(`callTool:${call.tool}@${closed ? 'closed' : 'waiting'}`); return { ok: true, risk: 'low', reason: 'ok', executed: true, result: { ok: true, output: 'listing' } }; },
+      writeReport: () => {},
+    };
+    const res = await adapter.run(ctx(), handlers);
+    expect(order).toEqual(['run-received', 'callTool:bash@waiting', 'tool_result:c1:true:listing']);
+    expect(res.ok).toBe(true);
+    expect(res.summary).toBe('finished');
+    expect(res.toolCalls).toBe(1);
+    expect(res.tokens).toEqual({ input: 7, output: 3, model: undefined });
+  }, 2000);
+
+  test('real Bun.spawn subprocess: streaming RPC tool call + tool_result writeback', async () => {
+    const scriptPath = path.join(dir, 'fake-pi.ts');
+    fs.writeFileSync(scriptPath, `let buf = '';\nprocess.stdin.on('data', (d) => {\n  buf += d.toString(); let i;\n  while ((i = buf.indexOf('\\n')) >= 0) {\n    const line = buf.slice(0, i); buf = buf.slice(i + 1);\n    if (!line.trim()) continue;\n    const m = JSON.parse(line);\n    if (m.method === 'run') process.stdout.write(JSON.stringify({ type: 'tool_call', id: 'r1', tool: 'read_file', args: { path: 'x' } }) + '\\n');\n    if (m.method === 'tool_result') {\n      process.stdout.write(JSON.stringify({ type: 'result', ok: true, result: 'stream-ok', usage: { input_tokens: 5, output_tokens: 2 } }) + '\\n');\n      setTimeout(() => process.exit(0), 20);\n    }\n  }\n});\n`);
+    const log: any[] = [];
+    const adapter = new PiAdapter({ command: [process.execPath, scriptPath] });
+    const res = await adapter.run(ctx(), okGate(log));
+    expect(res.ok).toBe(true);
+    expect(res.summary).toBe('stream-ok');
+    expect(res.toolCalls).toBe(1);
+    expect(res.tokens).toEqual({ input: 5, output: 2, model: undefined });
+    expect(log[0].tool).toBe('read_file');
+  }, 5000);
 
   test('default command is pi --mode rpc; missing binary produces clear error', async () => {
     const calls: any[] = [];

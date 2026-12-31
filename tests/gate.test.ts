@@ -285,6 +285,53 @@ describe('vaccine 2: circuit breaker', () => {
   });
 });
 
+describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () => {
+  test('cp/mv -t/--target-directory, external sources, and protected targets are HIGH', () => {
+    const cmds = [
+      'cp -t /tmp/evil src/a.ts', 'cp --target-directory=/tmp/evil src/a.ts', 'cp --target-directory /tmp/evil src/a.ts',
+      'cp -t ../outside src/a.ts', `cp -t ${root} src/a.ts`, `cp -t ${root} src/PROGRESS.md`,
+      'mv -t /tmp/evil src/a.ts', 'mv --target-directory=/tmp/evil src/a.ts', 'mv --target-directory /tmp/evil src/a.ts',
+      `mv -t ${root} PROGRESS.md`, 'mv -t ../outside src/a.ts',
+      'mv /tmp/outside-important.txt src/a.ts', 'mv ../outside.txt src/a.ts',
+      'cp /etc/passwd src/a.ts', 'ln -s /etc/passwd src/link',
+      'cp -t src/secret src/a.ts', 'cp -t', 'cp src/a.ts', 'mv src/a.ts',
+      'install -d /tmp/newdir', 'install -t /tmp/evil src/a.ts',
+    ];
+    for (const c of cmds) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('cp/mv/install/ln inside allowedPaths remain MEDIUM including -t inside allowed dir', () => {
+    for (const c of [
+      'cp src/a.ts src/b.ts', 'cp -t src/out src/a.ts', 'cp --target-directory=src/out src/a.ts',
+      'mv src/a.ts src/b.ts', 'mv -t src/out src/a.ts', 'mv --target-directory src/out src/a.ts',
+      'install -m 644 src/a.ts src/b.ts', 'install -d src/newdir', 'ln src/a.ts src/link.ts',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+  });
+
+  test('tar/unzip/make default HIGH unless -C/-d/--directory parsed and inside allowedPaths', () => {
+    for (const c of [
+      'tar -C /etc -xf /tmp/x.tar', 'tar --directory=/etc -xf /tmp/x.tar', 'tar -xf /tmp/x.tar', 'tar -C . -xf /tmp/x.tar',
+      'tar -C /tmp/evil --to-command=sh -xf x.tar', 'unzip /tmp/x.zip -d /etc', 'unzip -d /etc /tmp/x.zip',
+      'unzip /tmp/x.zip', 'unzip -o /tmp/x.zip', 'make -C /tmp/evil install', 'make -C /etc test', 'make install', 'make',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of [
+      'tar -C src/out -xf /tmp/x.tar', 'tar --directory=src/out -xf /tmp/x.tar',
+      'unzip /tmp/x.zip -d src/out', 'unzip -d src/out /tmp/x.zip', 'make -C src/pkg test',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    expect(bashRisk('unzip -l /tmp/x.zip')).toBe('low');
+  });
+
+  test('Gate refuses cp -t into project root without executing', async () => {
+    const gate = new Gate();
+    let calls = 0;
+    const res = await gate.execute({ tool: 'bash', args: { command: `cp -t ${root} src/PROGRESS.md` } }, ctx, () => { calls++; return { ok: true }; });
+    expect(res.risk).toBe('high');
+    expect(res.denied).toBe(true);
+    expect(res.executed).toBe(false);
+    expect(calls).toBe(0);
+  });
+});
+
 describe('default executor', () => {
   test('write_file and bash run inside worktree', async () => {
     const gate = new Gate();

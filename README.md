@@ -33,14 +33,17 @@ taiyi-bot --dir /path/to/project plan
 # 4. Mock 模式端到端跑通六步状态机（不触网、不需要真实 LLM）
 taiyi-bot --dir /path/to/project run --mock --script mock-script.json --summary "本轮交付"
 
-# 5. 项目级外部确定性终止谓词检查 / 单任务验证
+# 5. 项目级外部确定性终止谓词检查 / 单任务验证（验收命令同样受权限闸门约束）
 taiyi-bot --dir /path/to/project verify
 taiyi-bot --dir /path/to/project verify --task T-01
 
-# 6. 阶段归档压缩（移入 docs/archive/phase-N.md）
+# 6. 阶段末批量审批中危操作（CLI 入口；TUI 内为 /approve）
+taiyi-bot --dir /path/to/project approve-medium --approval allow
+
+# 7. 阶段归档压缩（移入 docs/archive/phase-N.md）
 taiyi-bot --dir /path/to/project archive --phase "Phase 1" --summary "基础框架"
 
-# 7. 单屏 TUI（非 TTY 下打印一次快照）
+# 8. 单屏 TUI（非 TTY 下打印一次快照）
 taiyi-bot --dir /path/to/project tui --mock
 ```
 
@@ -48,12 +51,13 @@ taiyi-bot --dir /path/to/project tui --mock
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `init` | 初始化 `plan.md` / `PROGRESS.md`、`.handoff/{runs,locks,worktrees}` 与 `templates/` 引导脚本模板 |
+| `init` | 初始化 `plan.md` / `PROGRESS.md`、`.handoff/{runs,locks,worktrees}` 与 `templates/` 引导脚本模板；若仓库尚无提交则自动创建初始提交（空目录可直接 `run --mock`） |
 | `status` | 显示分支/Commit/未提交改动、PROGRESS 行数与水位、任务列表、PID 锁、模型路由与 Token 费用；支持 `--json` |
 | `plan` | 解析 `plan.md` 生成任务信封与静态分区批次；支持 `--json`、`--task T-xx` |
 | `run` | 执行六步状态机；支持 `--mock`、`--script <file>`、`--adapter`、`--model`、`--task`、`--max-concurrency`、`--approval`、`--phase`、`--summary`、`--json` |
-| `verify` | 外部确定性终止谓词检查；`--task T-xx` 在对应 worktree 执行验收命令 |
-| `archive` | 归档压缩当前阶段到 `docs/archive/phase-N.md` 并瘦身 PROGRESS / plan |
+| `verify` | 外部确定性终止谓词检查；`--task T-xx` 在对应 worktree 经权限闸门执行验收命令（LOW 执行 / MEDIUM 审计 / HIGH 需审批，拒绝则不执行且不判 verified） |
+| `archive` | 归档压缩当前阶段到 `docs/archive/phase-N.md` 并瘦身 PROGRESS / plan（写回经 `writeProgressDoc` 校验与槽位/红线检查） |
+| `approve-medium` | 阶段末批量审批待处理中危操作：`--approval allow` 批量批准，交互终端逐项确认；TUI 中为 `/approve` |
 | `tui` | 启动单屏极简 TUI（纯键盘；非 TTY 打印快照） |
 
 `run --mock` 的 `--script` 为确定性 Mock 脚本，例如：
@@ -69,7 +73,7 @@ taiyi-bot --dir /path/to/project tui --mock
 
 ```text
 src/
-├── index.ts              # 无头 CLI（init/plan/run/verify/archive/status/tui）
+├── index.ts              # 无头 CLI（init/plan/run/verify/archive/approve-medium/status/tui）
 ├── doc/
 │   ├── parser.ts         # plan.md / PROGRESS.md 区块解析、首屏截断、Token 估算与校验
 │   ├── writer.ts         # JSON Patch 应用、确定性渲染、原子写回、水位线与归档压缩
@@ -88,15 +92,15 @@ templates/
 tests/                    # bun:test 自动化测试（不计入 src 代码红线）
 ```
 
-- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 1,500（当前约 1,440 行）。
+- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 1,500（当前约 1,357 行）。
 - **单一真相源**：状态全部存于 Git 可追踪的 Markdown，无外部数据库。
 - **单写者**：Worker 只能写 `.handoff/runs/{task-id}.md`；`plan.md` / `PROGRESS.md` 仅 Coordinator 通过 `writer.ts` 原子写入。
 - **六步状态机**：定位（Locate）→ 对账（Reconcile）→ 计划（Plan）→ 并发实施（Execute）→ 证据验收（Verify）→ 交接归档（Handoff & Archive）。定位与对账由确定性代码完成，冷启动上下文包严格 ≤ 2,500 Tokens（读取侧 `readFirstNLines(100)` 硬截断）。
-- **外部确定性终止谓词**：任务完成必须同时满足 `verified`、验证命令 `rc=0`、证据指针非空且与当前 HEAD 版本一致；不接受 Worker 自述完成。
+- **外部确定性终止谓词**：任务完成必须同时满足 `verified`、验证命令 `rc=0`、证据指针非空、证据文件实际存在且与当前 HEAD 版本一致；不接受 Worker 自述完成。
 
 ### 四颗“疫苗”（代码级硬实现）
 
-1. **Bash 命令级拦截**：`gate.ts` 对终端命令做词法解析，覆盖引号、管道、重定向写文件、命令替换、`bash -c`、`python -c` / `node -e` / `bun -e` 脚本绕道、`find -delete/-exec`、`awk system()` 等；无法判定按高危处理。文件编辑工具同样按 `allowedPaths` / `forbiddenPaths` 与 worktree 边界拦截。
+1. **Bash 命令级拦截**：`gate.ts` 对终端命令做词法解析，覆盖引号、管道、重定向写文件、命令替换、`bash -c`、`python -c` / `node -e` / `bun -e` 脚本绕道、`find -delete/-exec`、`awk system()` 等；无法判定按高危处理。`cp`/`mv`/`install`/`ln` 完整解析 `-t`/`--target-directory`、源与目标路径并纳入 `classifyWrite`（`mv`/`cp` 源跨出 worktree → HIGH）；`tar`/`unzip`/`make` 默认 HIGH，仅在严格解析 `-C`/`-d`/`--directory` 且目标位于允许边界内时才降级为 MEDIUM。文件编辑工具同样按 `allowedPaths` / `forbiddenPaths` 与 worktree 边界拦截。
 2. **熔断器**：同一任务/工具 60 秒内连续失败 3 次立即熔断并转阻塞，不再调用执行器，杜绝重试风暴。
 3. **Worktree 本地配置同步**：创建 `.handoff/worktrees/T-XX`（分支 `taiyi/T-XX`）时按 `.worktreeinclude` 软链或拷贝 `.env` / 本地配置 / `node_modules`，随后执行 `setup.local.sh` 与 `init.sh` 基线验证；基线失败不派发任务。
 4. **单任务预算**：任务信封强制携带 `maxToolCalls`（默认且硬上限 15）与 `timeoutSeconds`；触顶立即中止并记录，不允许无界重试。审批等待期间预算计时暂停、不空转。
@@ -109,21 +113,21 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 | 中危 | 执行后审计记录，支持阶段末 `approveMediumBatch()` 批量审批 | 允许边界内的文件写入、依赖安装、短时外部调用 |
 | 高危 | 挂起等待人工审批：`y` 单次放行，`n` 拒绝并把原因返回 Worker | `git commit/push/reset --hard/clean/branch -D`、`rm`、越界写入、部署/云资源/付费 API、无法判定命令 |
 
-`plan.md` 中的计划、勾选框与历史命令不会自动授予任何额外权限。
+`plan.md` 中的计划、勾选框与历史命令不会自动授予任何额外权限。`plan.md` 的 `verificationCommand` 与 `verify --task` 验收路径和 Worker 工具调用走同一 `evalCommand` 分类：LOW 直接执行、MEDIUM 执行并审计、HIGH 必须经 `approvalHandler`（无通道或拒绝则不执行，退出码 126，且绝不会被记为 verified）。中危操作写入 `.handoff/audits/medium.json`，阶段末由 `approve-medium`（或 TUI `/approve`、`run --approval allow`）批量审批。
 
 ### 文档治理
 
 - `PROGRESS.md` 固定 5 槽位：交接四问（覆写）、活跃项与阻塞、近期验证证据（FIFO ≤ 5）、有效约束（≤ 8）、归档索引（≤ 5）。
-- 行数水位：≤ 80 安全；81–100 黄线告警；> 100 红线拒绝写回并触发归档压缩（`handoff` 自动归档 + TUI 刷新自动归档）。
+- 行数水位：≤ 80 安全；81–100 黄线告警；> 100 红线拒绝写回并触发归档压缩（`handoff` / 漂移与冲突持久化 / TUI 刷新自动归档）。槽位上限（活跃项 ≤ 15、证据 FIFO ≤ 5、约束 ≤ 8、归档索引 ≤ 5）在 `validateProgress` 中统一校验；漂移/冲突持久化与 `archivePhase` 均经 `writeProgressDoc` 校验后原子写回。
 - 认识论标签：`[已观测]` / `[推断]` / `[待验证]`；证据必须带 Provenance（角色、时间、Commit、证据路径）；勾选 `[x]` 必须携带非空 `evidenceRef`；任务 ID 唯一且拒绝悬空 `T-XX` 引用。
-- 漂移检测：PROGRESS 证据记录的 Commit 与当前 HEAD 不一致时，自动降级为 `[待重新验证 · 代码已变更]`。
+- 漂移检测：PROGRESS 证据记录的 Commit 与当前 HEAD 不一致时，自动降级为 `[待重新验证 · 代码已变更]`（`runFlow` 与 TUI `refreshState` 启动时都会检测、经校验持久化并展示）。
 - 文档与现场冲突（如已勾选但证据文件缺失）保留双出处记录为 `冲突阻塞` 并暂停执行，等待人工裁决。
 
 ### 并发与隔离
 
-- 静态文件分区：`allowedPaths` / `sharedFiles` 有交集的任务强制串行，无交集才进入同一批次并发；依赖任务排入后续批次。
+- 静态文件分区：`allowedPaths` / `sharedFiles` 有交集的任务强制串行，无交集才进入同一批次并发；依赖任务排入后续批次，前置任务未 verified 时后继自动跳过并标记 `阻塞（依赖任务未 verified）`。
 - 有界并发队列：`maxConcurrency` 硬上限 3。
-- PID 锁：`.handoff/locks/T-XX.lock` 防重入；存活 PID 拒绝重启（CLI 退出码 2），已退出 PID 标记 `[异常退出 · 待核查]`，需显式处理。
+- PID 锁：`.handoff/locks/T-XX.lock` 使用 `O_EXCL`/`wx` 原子创建并回读复核，防并发抢锁与重入；存活 PID 拒绝重启（CLI 退出码 2），已退出 PID 标记 `[异常退出 · 待核查]`，需显式 `force` 处理。
 - 只读核验者：默认 `DeterministicVerifier('Coordinator')`，写代码者不得自盖验收章；自定义 `ReadOnlyVerifier` 可注入，冲突结论并列双方出处置为 `冲突阻塞`。
 - Worktree 中的改动保留在 `.handoff/worktrees/T-XX` 供人工审阅/合并，不会自动提交或发布。
 
@@ -134,7 +138,7 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 - **顶部状态条**：项目名 / 分支与 Commit / 活跃 Worker 数 / 累计 Token（in/out）与预估费用 / `PROGRESS.md` 行数水位。
 - **左侧（约 35%）**：任务与 Worker 列表、状态图标（`●` 运行中、`⏸` 待审批、`✓` 已观测、`?` 待验证、`✗` 阻塞/失败）、耗时，以及防重入作业锁（含陈旧锁 `[异常退出 · 待核查]`）。
 - **右侧（约 65%）**：`Tab` 在「实时执行视图」与「交接首屏视图」间切换。
-- **底部 2 行**：权限审批提示 `[闸门] ... [y]允许 / [n]拒绝 / [d]查看Diff`；输入行支持 `/plan`、`/run`、`/verify`、`/archive`、`/status` 与自然语言输入。
+- **底部 2 行**：权限审批提示 `[闸门] ... [y]允许 / [n]拒绝 / [d]查看Diff`；输入行支持 `/plan`、`/run`、`/verify`、`/archive`、`/approve`（阶段末批量审批中危）、`/status` 与自然语言输入（自然语言输入当前为占位提示，实际动作请用斜杠命令或 CLI）。
 
 按键：`Tab` 切换视图、`↑/↓` 或 `j/k` 选择任务、`y/n/d` 响应审批、`Enter` 提交、`Backspace` 删除、`q`/`Ctrl-C` 退出。渲染函数 `renderApp` 为纯函数，可在测试中直接断言；非 TTY 环境 `tui` 打印一次快照后退出。
 
@@ -158,7 +162,8 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 ```
 
 - 可选适配器：`pi` | `claude`（`ClaudeCliAdapter`）| `codex`（`CodexAdapter`）| `mock`（`MockAdapter`）。
-- 所有 CLI 适配器支持可注入 `spawn`（`AdapterDeps.spawn`），单测用假命令/假输出，不触网。
+- **流式与双向 RPC**：`defaultSpawn` 使用 `Bun.spawn` 异步读取 stdout 并逐行解析 NDJSON；`PiAdapter` 在长驻 `pi --mode rpc` 进程中一边流式读取事件、一边对每个 `tool_call` 执行网关工具调用，并把 `{ "jsonrpc": "2.0", "id": <call.id>, "method": "tool_result", "params": { "ok", "output", "error" } }` 写回 stdin，随后继续读取直至 `result` 事件与进程退出。`ClaudeCliAdapter`/`CodexAdapter` 同样逐行流式解析事件并即时回调工具/审批；注意真实 `claude -p` / `codex exec` 自行执行工具，其副作用无法由本进程 Gate 事中拦截，严格审批场景请使用 Pi RPC 或外部沙箱。
+- 所有 CLI 适配器支持可注入 `spawn`（`AdapterDeps.spawn`：可返回批处理 `{code,stdout,stderr}` 或流式 `AdapterProcess{stdout,stderr,stdin,exited}`），单测用假命令/假输出/流式长驻进程，不触网。
 - 费用估算：`estimateCost(tokens, config)` 按 `pricing` 表计算；适配器返回的 `costUsd` 优先。
 
 ## 配置项
@@ -168,8 +173,8 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 | `maxConcurrency` | 并发 Worker 上限（硬上限 3） | `3` |
 | `coordinator` / `worker` | `{ adapter, model, command }` 角色级模型路由 | `pi` |
 | `adapters.{pi,claude,codex}.command` | 各适配器启动命令 | 内置默认 |
-| `budget.maxToolCalls` | 任务工具调用预算（硬上限 15） | `15` |
-| `budget.timeoutSeconds` | 单任务超时（审批等待不计时） | `300` |
+| `budget.maxToolCalls` | 默认任务工具调用预算（硬上限 15；任务行未写 `budget=` 时生效） | `15` |
+| `budget.timeoutSeconds` | 默认单任务超时（审批等待不计时；任务行未写 `timeout=` 时生效） | `300` |
 | `pricing.<model>` | `{ inputPerMTok, outputPerMTok }` 费用估算 | 内置表 |
 
 ## 测试
@@ -178,20 +183,24 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 bun test
 ```
 
-覆盖范围（97 个测试，7 个文件，全部自包含临时 Git 仓库，不触网）：
+覆盖范围（120 个测试，7 个文件，全部自包含临时 Git 仓库，不触网；含真实子进程流式 RPC 与并发抢锁竞态测试）：
 
-- `tests/doc.test.ts`：模板解析、任务 ID 唯一/悬空引用、FIFO 证据截断、红线/黄线水位、证据勾选门禁、认识论标签与 Provenance、原子写回、归档压缩、首次接手回读。
-- `tests/worktree.test.ts`：Git 状态、worktree 创建/清理、`.worktreeinclude` 同步与 setup/init 基线、PID 锁存活/陈旧检测、漂移降级。
-- `tests/gate.test.ts`：Bash 词法级拦截（重定向/管道/脚本绕道/越界）、工具边界、分级审批与批量审批、单任务预算（含审批等待暂停）、熔断器。
-- `tests/adapter.test.ts`：MockAdapter、PiAdapter 流式事件解析与错误、Claude/Codex 适配器假命令、角色模型路由与费用估算。
-- `tests/orchestrator.test.ts`：冷启动上下文字数预算、对账/冲突、漂移持久化、静态分区与有界并发、六步 Mock 端到端、审批/预算/熔断集成、只读核验与冲突并列记录、锁与基线阻断、水位自动归档、确定性终止谓词。
-- `tests/ui.test.ts`：状态收集、纯渲染布局（顶部/左侧/右侧双视图/底部两行）、审批提示、锁展示、Token/费用、水位自动归档、非 TTY 快照。
-- `tests/cli.test.ts`：`init`/`status`/`plan`/`run --mock`/`verify`/`archive`/`tui`、重入退出码 2。
+- `tests/doc.test.ts`：模板解析、任务 ID 唯一/悬空引用、FIFO 证据截断、红线/黄线水位、槽位上限（活跃项 ≤ 15）、证据勾选门禁、完整信封字段（budget/timeout/rollback/shared/stop/自定义键）round-trip、认识论标签与 Provenance、原子写回、归档压缩与校验、`applyProgressPatchAuto` 红线自动归档、首次接手回读。
+- `tests/worktree.test.ts`：Git 状态、worktree 创建/清理、`.worktreeinclude` 同步与 setup/init 基线、PID 锁存活/陈旧检测、`O_EXCL` 原子锁与双进程抢锁竞态、漂移降级。
+- `tests/gate.test.ts`：Bash 词法级拦截（重定向/管道/脚本绕道/越界、`cp/mv/install/ln -t/--target-directory` 与源越界、`tar -C`/`unzip -d`/`make -C`）、工具边界、分级审批与批量审批、单任务预算（含审批等待暂停）、熔断器。
+- `tests/adapter.test.ts`：MockAdapter、PiAdapter 流式事件与双向 `tool_result` 写回、长驻进程交互时序测试、真实 `Bun.spawn` 子进程流式 RPC、Claude/Codex 适配器假命令、角色模型路由与费用估算。
+- `tests/orchestrator.test.ts`：冷启动上下文字数预算、对账/冲突、漂移持久化、静态分区与有界并发、六步 Mock 端到端、审批/预算/熔断集成、只读核验与冲突并列记录、锁与基线阻断、水位自动归档、确定性终止谓词；验收命令经闸门（高危 `n`/无通道不执行且不判 verified、`y` 执行、中危审计）；配置预算默认值生效与 clamp；依赖失败跳过后继；证据文件存在/版本校验。
+- `tests/ui.test.ts`：状态收集、纯渲染布局（顶部/左侧/右侧双视图/底部两行）、审批提示、锁展示、Token/费用、水位自动归档、TUI 漂移检测/持久化/展示、非 TTY 快照。
+- `tests/cli.test.ts`：`init`（空目录自动初始提交）/`status`/`plan`/`run --mock`/`verify`（含 `--task` 高危审批拦截与中危审计）/`archive`/`approve-medium`/`tui`、重入退出码 2。
 
 ## 设计决定与已知限制
 
 - `src/` 代码压缩排版以满足 ≤1,500 行红线；测试位于 `tests/`，不计入红线。
 - Worker 的改动不自动提交/合并：`git commit/push` 属高危操作，需人工审批；Worktree 保留供审阅，回滚策略写入任务信封。
-- `verify` 默认只做确定性文档/证据检查；真实命令执行需 `--task T-xx`（worktree 存在时）。
+- `verify` 默认只做确定性文档/证据检查；真实命令执行需 `--task T-xx`（worktree 存在时）并同样走权限闸门与审批。
 - 无头 CLI 的非交互模式默认拒绝高危操作（`--approval deny`）；交互终端下实时询问 `y/n`。
 - Pi CLI 未预装时 `PiAdapter` 会返回清晰错误；测试与演示使用 `--mock`。
+- 真实 `pi --mode rpc` / `claude -p` / `codex exec` 端到端未在预装环境验证；流式/双向协议按本仓库约定实现并有假进程与真实子进程单测，真实 CLI 参数/协议细节可能需要按实际版本微调。
+- 真实 `claude`/`codex` CLI 自行执行工具，本进程只能流式解析并审计 `tool_use` 事件，无法事中阻止其外部副作用；需要硬拦截时请使用 Pi RPC 或 OS 级沙箱。
+- TUI 运行期间尚无 `onEvent` 实时日志/耗时更新（`/run` 完成后一次性刷新）；自然语言输入仍为占位（PRD §5 交互以斜杠命令落地）。
+- 规格中“孤立小改动直连模式”与验收标准变更留痕 `decisions/DEC-XX.md` 仍属后续范围；Coordinator 角色配置可加载/可创建适配器，但运行时规划/核验/交接仍由确定性代码执行（`worker` 与适配器路由已生效）。

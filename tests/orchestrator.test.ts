@@ -7,7 +7,7 @@ import {
   pathsOverlap, filesConflict, runPool, executeTask, DeterministicVerifier, terminationPredicate, handoff,
   runFlow, verifyProject, executeTask as _exec, type TaskEnvelope, type TaskRunOutcome,
 } from '../src/core/orchestrator.ts';
-import { MockAdapter, type WorkerAdapter, type WorkerRunContext, type WorkerHandlers, type WorkerResult } from '../src/core/adapter.ts';
+import { MockAdapter, ClaudeCliAdapter, CodexAdapter, type WorkerAdapter, type WorkerRunContext, type WorkerHandlers, type WorkerResult } from '../src/core/adapter.ts';
 import { detectGitState, git, acquireLock, releaseLock, runCmd, lockPath, listLocks } from '../src/core/worktree.ts';
 import { parsePlan, parseProgress, validatePlan } from '../src/doc/parser.ts';
 import { renderProgress, writeProgress } from '../src/doc/writer.ts';
@@ -838,5 +838,22 @@ describe('watermark auto archive on handoff', () => {
     expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].checked).toBe(true);
     const arch = fs.readFileSync(h.archived!, 'utf8');
     expect(arch).toContain('Phase 1');
+  });
+});
+
+describe('T-10 Claude/Codex without a pre-approved tool channel stay fail-closed end to end', () => {
+  test('runFlow blocks every task without spawning anything or creating worktree/lock/report', async () => {
+    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    for (const Adapter of [ClaudeCliAdapter, CodexAdapter]) {
+      const res = await runFlow(dir, { adapter: new Adapter() });
+      expect(res.ok).toBe(false);
+      expect(res.outcomes.map((o) => o.status)).toEqual(['blocked']);
+      expect(res.outcomes[0].reason).toContain('事前工具审批');
+      expect(res.terminal.done).toBe(false);
+      expect(res.terminal.pending).toEqual(['T-01']);
+      expect(fs.readdirSync(dir).filter((n) => !n.startsWith('.'))).toEqual(['README.md', 'PROGRESS.md', 'plan.md'].sort()); // 不建 worktree、不留报告
+      expect(listLocks(dir)).toEqual([]); // 不落锁
+      expect(fs.existsSync(path.join(dir, '.handoff/runs'))).toBe(false); // 不写证据/报告
+    }
   });
 });

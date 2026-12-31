@@ -47,3 +47,15 @@
 [已观测] 裁决后复验通过。源码 1,983 / 2,000 行，Bun 测试 155 通过、0 失败，类型检查通过。最终合并评审复跑结果一致，支持范围内准予合并。T-09 保留尚待验证的项目。
 
 - [ ] T-09 · 审核整改与独立复验 · allowed=src/**,tests/**,README.md,docs/** · verify=bun test
+
+## T-10 · 残余验证与直连补强（当前阶段）
+
+[方案与批准边界：`.handoff/runs/T-10-live-pi.md`](.handoff/runs/T-10-live-pi.md) · [整改报告 T-10 章节](docs/reports/codex-remediation.md)
+
+- [ ] T-10.1 · 真实 Pi 回合：disposition/env 透传修复、`TAIYI_LIVE_PI=1` opt-in 测试、6 次真实调用与脱敏证据、真实捕获转离线夹具 · allowed=src/core/adapter.ts,tests/**,.handoff/**,docs/** · verify=bun test
+- [ ] T-10.2 · 提供方精确 Token 计量：cacheRead/cacheWrite/totalTokens、错误回合累加、costUsd 优先、UI/status/证据同步与夹具回放 · allowed=src/**,tests/** · verify=bun test
+- [ ] T-10.3 · 进程组回收方案 A+B：同组孙进程回收离线证明、逃逸原语 HIGH、文档改为已证明边界 + 未承诺范围；拒绝方案 C · allowed=tests/**,README.md,docs/** · verify=bun test
+- [ ] T-10.4 · `direct` 补强（项目锁冲突拒绝写、审计落盘、路径边界）与确定性 `triage` 建议（永不自动执行写入） · allowed=src/**,tests/** · verify=bun test
+- [ ] T-10.5 · Claude/Codex fail-closed 收尾：拒绝信息、CLI 退出码 3、runFlow 端到端回归；不实现真实审批通道 · allowed=src/**,tests/**,docs/** · verify=bun test
+
+[已观测] 五个子项已实现并在本 worktree 验证：1,995 / 2,000 行（DEC-01 上限未动），`bun test` 168 通过 0 失败 1 跳过（opt-in live）、`bunx tsc --noEmit` 与 `bun run lines` 通过；勾选待独立复验后由复验者执行（同 T-09 约定）。真实工具回环因提供方网关不返回结构化 tool_calls 保留 [待验证]（证据 `.handoff/runs/T-10-live-pi.md`）。

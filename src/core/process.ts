@@ -9,9 +9,7 @@ export function sandboxCommand(command: string[], root: string, writable: string
   const readable = [project, '/usr', '/System', '/Library', '/bin', '/sbin', '/private/etc', '/private/var/db', '/dev', '/opt/homebrew'];
   let executable: string | undefined;
   try { executable = realpathSync(command[0]); } catch { /* executable may not exist */ }
-  for (const entry of readable.slice()) {
-    try { readable.push(realpathSync(entry)); } catch { /* optional system path */ }
-  }
+  for (const entry of readable.slice()) { try { readable.push(realpathSync(entry)); } catch { /* optional system path */ } }
   const filter = (kind: string, value: string) => `(${kind} ${JSON.stringify(value)})`;
   if (scratch) readable.push(scratch);
   const writes = writable.map((p) => resolve(project, p));
@@ -42,11 +40,8 @@ export async function runIsolated(command: string[], opts: { cwd: string; env: R
   const cancel = () => stop(125);
   opts.signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => stop(124), Math.max(1, opts.timeoutMs));
-  const capture = (out: boolean) => (chunk: Buffer) => {
-    bytes += chunk.length;
-    if (bytes > 1024 * 1024) return stop(122);
-    if (out) stdout += chunk.toString(); else stderr += chunk.toString();
-  };
+  const capture = (out: boolean) => (chunk: Buffer) => { bytes += chunk.length; if (bytes > 1024 * 1024) return stop(122);
+    if (out) stdout += chunk.toString(); else stderr += chunk.toString(); };
   child.stdout.on('data', capture(true)); child.stderr.on('data', capture(false));
   try {
     const code = await new Promise<number>((done, fail) => {

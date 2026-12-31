@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { realTarget } from './gate.ts';
+import type { AdapterTokens } from './adapter.ts';
 import { git } from './worktree.ts';
 
 export function worktreePatch(dir: string): string {
@@ -28,7 +29,7 @@ export function testedSnapshot(dir: string, patch = worktreePatch(dir)): string 
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 export interface Evidence {
   task: string; command: string; code: number; verifier: string; implementer: string; time: string;
-  base: string; snapshot: string; worktree: string; verified: boolean;
+  base: string; snapshot: string; worktree: string; verified: boolean; usage?: AdapterTokens; costEstimated?: boolean;
 }
 export const evidenceLine = (record: Evidence) => `<!-- taiyi-acceptance ${JSON.stringify(record).replace(/--/g, '\\u002d\\u002d')} -->`;
 export function evidenceError(dir: string, evidence: string, task: { id: string; verify: string }, head: string): string | undefined {

@@ -5,7 +5,7 @@ import * as readline from 'node:readline';
 import { parsePlan, parseProgress, readFirstNLines } from '../doc/parser.ts';
 import { archivePhase, renderProgress, waterLevel, recoverDocuments, writeTextAtomic, type WaterLevel } from '../doc/writer.ts';
 import { detectGitState, listLocks, reconcileDrift, acquireLock, releaseLock, type LockInfo } from '../core/worktree.ts';
-import { estimateCost, loadConfig, type AdapterTokens, type AdapterEvent, type TaiyiConfig, type WorkerAdapter } from '../core/adapter.ts';
+import { addTokens, costEstimated, estimateCost, loadConfig, type AdapterTokens, type AdapterEvent, type TaiyiConfig, type WorkerAdapter } from '../core/adapter.ts';
 import { worktreePatch } from '../core/evidence.ts';
 import type { ApprovalHandler, ApprovalAnswer, ApprovalRequest } from '../core/gate.ts';
 export interface AppTask { id: string; title: string; status: string; icon: string; worker?: string; elapsedMs?: number }
@@ -48,9 +48,9 @@ export function refreshState(projectDir: string, prev?: Partial<AppState>, opts:
 export function createAppState(projectDir: string, opts: RefreshOptions = {}): AppState { return refreshState(projectDir, undefined, opts); }
 function readTokens(projectDir: string): AdapterTokens { try { const p = path.join(projectDir, '.handoff', 'tokens.json'); return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : { input: 0, output: 0 }; }
   catch { return { input: 0, output: 0 }; } }
-export function applyTokens(state: AppState, tokens: AdapterTokens, config?: TaiyiConfig): AppState { const total = { input: state.tokens.input + tokens.input, output: state.tokens.output + tokens.output, model: tokens.model ?? state.tokens.model };
-  try { fs.mkdirSync(path.join(state.projectDir, '.handoff'), { recursive: true }); writeTextAtomic(path.join(state.projectDir, '.handoff', 'tokens.json'), JSON.stringify({ ...total, costUsd: state.costUsd + estimateCost(tokens, config) })); } catch { /* ignore */ }
-  return { ...state, tokens: total, costUsd: state.costUsd + estimateCost(tokens, config) }; }
+export function applyTokens(state: AppState, tokens: AdapterTokens, config?: TaiyiConfig): AppState { const total = addTokens(state.tokens, tokens), cost = state.costUsd + estimateCost(tokens, config);
+  try { fs.mkdirSync(path.join(state.projectDir, '.handoff'), { recursive: true }); writeTextAtomic(path.join(state.projectDir, '.handoff', 'tokens.json'), JSON.stringify({ ...total, costUsd: cost })); } catch { /* ignore */ }
+  return { ...state, tokens: total, costUsd: cost }; }
 const charWidth = (ch: string): number => (ch.codePointAt(0)! > 0x2e80 ? 2 : 1);
 export function clipDisplay(text: string, width: number): string { let out = '', w = 0;
   for (const ch of text) { const cw = charWidth(ch); if (w + cw > width) break; out += ch; w += cw; }
@@ -80,7 +80,7 @@ export function renderApp(state: AppState, opts: RenderOptions = {}): string { c
   for (let i = 0; i < Math.max(1, height - 3); i++) body.push(` ${clipDisplay(left[i] ?? '', leftWidth - 1)}${color ? '│' : '|'}${clipDisplay(right[i] ?? '', rightWidth)}`);
   const levelLabel = state.level === 'safe' ? 'safe' : state.level === 'yellow' ? '黄线告警' : '红线熔断';
   const missing = state.locks.filter((l) => !l.alive).length;
-  const top = ` taiyi-bot | ${state.projectName} | ${state.branch || '-'}@${state.commit || '-'}${state.dirtyCount ? `*${state.dirtyCount}` : ''} | 活跃Worker ${state.activeWorkers}${missing ? `(异常锁${missing})` : ''} | Token ${state.tokens.input}/${state.tokens.output} $${state.costUsd.toFixed(4)} | PROGRESS ${state.progressLines}/100 ${levelLabel}`;
+  const top = ` taiyi-bot | ${state.projectName} | ${state.branch || '-'}@${state.commit || '-'}${state.dirtyCount ? `*${state.dirtyCount}` : ''} | 活跃Worker ${state.activeWorkers}${missing ? `(异常锁${missing})` : ''} | Token ${state.tokens.input}/${state.tokens.output} c${(state.tokens.cacheRead ?? 0) + (state.tokens.cacheWrite ?? 0)} Σ${state.tokens.totalTokens ?? state.tokens.input + state.tokens.output} ${costEstimated(state.tokens) ? '≈$' : '$'}${state.costUsd.toFixed(4)} | PROGRESS ${state.progressLines}/100 ${levelLabel}`;
   const approvalLine = state.approval ? wrap('43;30', clipDisplay(`[y]允许 / [n]拒绝 / [d]查看Diff · ${cleanTerminal(state.approval.prompt)}`, width)) : clipDisplay(state.message ?? '', width);
   const inputLine = clipDisplay(`> ${state.input || '/plan  /run  /verify  /archive  /approve  /status'}`, width);
   return [wrap('7', clipDisplay(top, width)), ...body, approvalLine, inputLine].join('\n'); }
@@ -127,12 +127,8 @@ export async function runTui(projectDir: string, opts: TuiOptions = {}): Promise
       const logs = state.taskLogs ??= {};
       if (text) logs[id] = [...(logs[id] ?? []), cleanTerminal(text)].slice(-80);
       if (event.tokens) usage.set(id, event.tokens);
-      state.tokens = { input: original.input, output: original.output };
-      state.costUsd = initialCost;
-      for (const tokens of usage.values()) {
-        state.tokens.input += tokens.input; state.tokens.output += tokens.output;
-        state.costUsd += estimateCost(tokens, config);
-      }
+      state.tokens = Array.from(usage.values()).reduce((acc, tokens) => addTokens(acc, tokens), original);
+      state.costUsd = initialCost + Array.from(usage.values()).reduce((acc, tokens) => acc + estimateCost(tokens, config), 0);
       const task = state.tasks.find((item) => item.id === id);
       if (task) { task.status = event.type === 'result' ? '待验证' : '运行中'; task.icon = statusIcon(task.status); task.elapsedMs = Date.now() - started.get(id)!; }
       state.activeWorkers = state.tasks.filter((task) => task.status === '运行中').length;

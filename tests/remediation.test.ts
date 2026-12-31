@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createApprovalHandler, approvalFingerprint, main } from '../src/index.ts';
+import { createApprovalHandler, approvalFingerprint, main, triage } from '../src/index.ts';
 import { MockAdapter, PI_FLAGS, PI_VERSION, TOOL_BRIDGE, defaultSpawn } from '../src/core/adapter.ts';
 import { Gate, evaluateToolCall, lexCommand, resolveBunExecutable } from '../src/core/gate.ts';
 import { runFlow, verifyProject } from '../src/core/orchestrator.ts';
@@ -120,9 +121,60 @@ test('M2 coordinator routes at runtime and DEC records original acceptance', asy
 test('M2 direct read-only mode leaves the directory without a task ledger', async () => {
   fs.writeFileSync(path.join(dir, 'sample.txt'), 'ok');
   expect(await main(['--dir', dir, 'direct', '--command', 'test -f sample.txt'])).toBe(0);
+  expect(fs.readdirSync(dir)).toEqual(['sample.txt']); // 只读直连不产生任何副作用
   expect(await main(['--dir', dir, 'direct', '--write', 'sample.txt', '--content', 'changed'])).toBe(0);
   expect(fs.readFileSync(path.join(dir, 'sample.txt'), 'utf8')).toBe('changed');
-  expect(fs.readdirSync(dir)).toEqual(['sample.txt']);
+  expect(fs.readdirSync(dir).sort()).toEqual(['.handoff', 'sample.txt']);
+});
+
+test('T-10 direct writes refuse on project-lock conflict, enforce a single-file boundary and persist audit', async () => {
+  fs.mkdirSync(path.join(dir, '.handoff/locks'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.handoff/locks/project.lock'), JSON.stringify({ taskId: 'project', pid: process.pid, startedAt: 'x' }));
+  expect(await main(['--dir', dir, 'direct', '--write', 'a.txt', '--content', 'x'])).toBe(2);
+  expect(fs.existsSync(path.join(dir, 'a.txt'))).toBe(false);
+  expect(!fs.existsSync(path.join(dir, '.handoff/runs')) || fs.readdirSync(path.join(dir, '.handoff/runs')).length === 0); // 锁冲突时不写入、不落审计
+  fs.rmSync(path.join(dir, '.handoff/locks/project.lock'));
+  for (const bad of ['../escape.txt', '/tmp/absolute.txt', 'src/*.ts', './dir/..']) {
+    expect(await main(['--dir', dir, 'direct', '--write', bad, '--content', 'x'])).toBe(1);
+  }
+  expect(fs.readdirSync(dir).filter((n) => n.endsWith('.txt'))).toEqual([]);
+  expect(await main(['--dir', dir, 'direct', '--write', 'plan.md', '--content', 'x'])).toBe(1);
+  expect(await main(['--dir', dir, 'direct', '--write', 'src/keep.txt', '--content', 'payload'])).toBe(0);
+  expect(fs.readFileSync(path.join(dir, 'src/keep.txt'), 'utf8')).toBe('payload');
+  const runsDir = path.join(dir, '.handoff/runs'), files = fs.readdirSync(runsDir).filter((f) => /^direct-.*\.jsonl$/.test(f)).sort();
+  expect(files.length).toBe(2); // 控制面拒绝与被接受的写入都留痕
+  const denied = JSON.parse(fs.readFileSync(path.join(runsDir, files[0]), 'utf8').trim().split('\n')[0]);
+  const accepted = JSON.parse(fs.readFileSync(path.join(runsDir, files[1]), 'utf8').trim().split('\n')[0]);
+  expect(denied).toMatchObject({ target: 'plan.md', approved: false, tool: 'write_file', bytes: 1 });
+  expect(denied.risk).toBe('high');
+  expect(denied.audits.length).toBeGreaterThanOrEqual(1);
+  expect(accepted).toMatchObject({ target: 'src/keep.txt', approved: true, bytes: 7, digest: createHash('sha256').update('payload').digest('hex') });
+  expect(accepted.audits.some((a: any) => a.risk === 'medium' && a.action === 'executed')).toBe(true);
+});
+
+test('T-10 triage is read-only and deterministic: batches, isolated single-file hints, never a write', async () => {
+  repo(['- [ ] T-01 · tiny · allowed=src/one.txt · verify=test -f src/one.txt',
+    '- [ ] T-02 · broad · allowed=src/**,tests/** · verify=bun test',
+    '- [ ] T-03 · gated · deps=T-02 · verify=ls']);
+  const before = fs.readdirSync(dir).sort();
+  const first = triage(dir), second = triage(dir);
+  expect(first).toEqual(second); // 确定性
+  expect(fs.readdirSync(dir).sort()).toEqual(before); // 分诊不写任何文件
+  const byId = Object.fromEntries(first.suggestions.map((s) => [s.taskId, s.kind]));
+  expect(byId['T-01']).toBe('isolated-single-file');
+  expect(byId['T-02']).toBe('needs-run');
+  expect(first.suggestions.filter((s) => s.taskId === 'T-03').map((s) => s.kind)).toEqual(['needs-run']);
+  expect(first.suggestions.find((s) => s.taskId === 'T-03')!.suggestion).toContain('T-02');
+  expect(first.waves.length).toBeGreaterThanOrEqual(1);
+  expect(first.waves[0]).toContain('T-01');
+  expect(first.head).toMatch(/^[0-9a-f]{7}$/);
+  const text = first.suggestions.map((s) => s.command).join('\n');
+  expect(text).not.toContain('--write'); // 永不建议自动写入
+  expect(text).not.toMatch(/direct --command "[^"]*>/); // 不引入重定向
+  expect(await main(['--dir', dir, 'triage', '--json'])).toBe(0);
+  fs.mkdirSync(path.join(dir, '.handoff/locks'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.handoff/locks/T-04.lock'), JSON.stringify({ taskId: 'T-04', pid: 999999, startedAt: 'x' }));
+  expect(triage(dir).suggestions.some((s) => s.taskId === 'T-04' && s.kind === 'stale-lock')).toBe(true);
 });
 
 test('L1 double-quoted continuation drops the newline', () => {

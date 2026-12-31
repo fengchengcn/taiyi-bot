@@ -115,6 +115,19 @@ describe('CLI', () => {
     expect(parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).evidence.length).toBe(0);
   });
 
+  test('T-10 run exits 3 when the adapter is fail-closed (Claude/Codex without a pre-approved channel)', async () => {
+    sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=test -f plan.md\n`);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
+    for (const adapter of ['claude', 'codex']) {
+      const r = await run(['--dir', dir, 'run', '--adapter', adapter]);
+      expect(r.code).toBe(3);
+      expect(r.logs.join('\n')).toContain('事前工具审批');
+      expect(fs.existsSync(path.join(dir, '.handoff/worktrees'))).toBe(false);
+    }
+  });
+
   test('run exits 2 when a live job lock prevents re-entry', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
     fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=test -f plan.md\n`);

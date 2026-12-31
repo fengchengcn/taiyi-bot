@@ -49,13 +49,15 @@ describe('TUI state and pure rendering', () => {
   test('renderApp draws top bar, left tasks/workers, right tab view, bottom approval+input', () => {
     initRepo(plan);
     let s = createAppState(dir);
-    const out = renderApp(s, { width: 100, height: 30, color: false });
+    const out = renderApp(s, { width: 120, height: 30, color: false });
     const lines = out.split('\n');
     expect(lines.length).toBe(30);
     expect(lines[0]).toContain(`taiyi-bot | ${path.basename(dir)}`);
     expect(lines[0]).toMatch(/@[0-9a-f]{7}/);
     expect(lines[0]).toContain('活跃Worker 0');
-    expect(lines[0]).toContain('Token 0/0');
+    expect(lines[0]).toContain('Token 0/0 c0');
+    expect(lines[0]).toContain('Σ0');
+    expect(lines[0]).toContain('≈$'); // 提供方未上报 cost → 标记为估算
     expect(lines[0]).toContain('PROGRESS');
     expect(lines[0]).toContain('/100');
     expect(lines[1]).toContain('任务与 Worker');

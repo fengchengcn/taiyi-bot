@@ -8,7 +8,7 @@ import { archivePhase, publishDocuments, recoverDocuments, waterLevel, validateR
 import { defaultPlanTemplate, EMPTY_PROGRESS } from './doc/templates.ts';
 import { detectGitState, listLocks, git, acquireLock, releaseLock, readLock } from './core/worktree.ts';
 import { runFlow, verifyProject, planEnvelopes, partitionTasks, runVerificationCommand, validVerification, locate, type RunFlowOptions } from './core/orchestrator.ts';
-import { MockAdapter, createAdapterForRole, loadConfig, estimateCost, type MockStep, type WorkerAdapter, type AdapterDeps, type AdapterTokens } from './core/adapter.ts';
+import { MockAdapter, addTokens, costEstimated, createAdapterForRole, loadConfig, estimateCost, type MockStep, type WorkerAdapter, type AdapterDeps, type AdapterTokens } from './core/adapter.ts';
 import { Gate, mergeMediumAudits, type ApprovalHandler, type ApprovalRequest } from './core/gate.ts';
 import { digest, worktreePatch } from './core/evidence.ts';
 import { cleanTerminal, runTui } from './ui/App.ts';
@@ -16,7 +16,9 @@ const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
 用法: taiyi-bot [--dir <项目目录>] <命令> [选项]
 命令:
   init      初始化 plan.md / PROGRESS.md 与 .handoff 目录
-  direct    直连执行获准的单条命令（不建档，使用 --command）
+  direct    直连执行单条只读命令（--command）或写入单个具体文件（--write/--content）
+            写入需项目锁（冲突退出码 2）、拒绝绝对路径/通配/.. 越界，并落盘审计 .handoff/runs/direct-*.jsonl
+  triage    只读分诊：批次、孤立小改动、异常锁与文档错误建议（永不自动执行写入、永不给出默认/多文件写）
   set-verify  更新 --task 的验收标准（--verify、--summary），保留 DEC 与历史证据
   recover   显式复核已退出的项目锁并重放待完成的文档事务
   status    显示 Git 现场、PROGRESS 水位、任务、锁与适配器配置
@@ -31,6 +33,7 @@ const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
 run 选项: --mock  --script <file>（MockAdapter JSON 脚本）  --adapter <pi|mock|claude|codex>  --model <id>
            --task <T-xx,...>  --max-concurrency <n>（硬上限 3）  --approval <interactive|deny|请求指纹>
            --phase <name>  --summary <text>
+退出码: 0 成功 · 1 未通过/参数错误 · 2 作业或项目锁冲突 · 3 适配器 fail-closed 阻塞（Claude/Codex 无事前审批通道）
 配置: 默认读取项目内 .taiyi-bot.json（角色路由 coordinator / worker / adapters / budget / pricing）。`;
 interface ParsedArgs { command: string; dir: string; flags: Record<string, string | boolean | string[]>; rest: string[] }
 export function parseArgs(argv: string[]): ParsedArgs { const flags: Record<string, string | boolean | string[]> = {}, rest: string[] = [];
@@ -68,7 +71,7 @@ export function collectStatus(dir: string) { const gitState = detectGitState(dir
   const lines = progressRaw ? progressRaw.replace(/\n$/, '').split('\n').length : 0;
   const progress = parseProgress(progressText), plan = fs.existsSync(planPath) ? parsePlan(fs.readFileSync(planPath, 'utf8')) : null;
   const config = loadConfig(dir);
-  let tokens = { input: 0, output: 0 };
+  let tokens: AdapterTokens = { input: 0, output: 0 };
   const statFile = path.join(dir, '.handoff', 'tokens.json');
   if (fs.existsSync(statFile)) { try { tokens = JSON.parse(fs.readFileSync(statFile, 'utf8')); } catch { /* ignore */ } }
   return { project: path.basename(dir), dir, git: gitState, lines, level: waterLevel(lines), progress, plan, locks: listLocks(dir), config, tokens,
@@ -82,7 +85,7 @@ export function cmdStatus(dir: string, asJson: boolean): number { const s = coll
   for (const t of s.plan?.tasks ?? []) console.log(`  [${t.checked ? 'x' : ' '}] ${t.id}  ${t.text}  allowed=${t.allowed.join(',') || '**'} verify=${t.verify || '(无)'}`);
   if (s.locks.length) { console.log('作业锁：'); for (const l of s.locks) console.log(`  ${l.taskId}  PID ${l.pid}  ${l.alive ? '运行中' : l.status}  started=${l.startedAt}`); } else console.log('作业锁：无');
   console.log(`模型路由：Coordinator=${s.config.coordinator?.adapter ?? '-'}${s.config.coordinator?.model ? '/' + s.config.coordinator.model : ''}  Worker=${s.config.worker?.adapter ?? 'pi'}${s.config.worker?.model ? '/' + s.config.worker.model : ''}`);
-  console.log(`Token 累计：in=${s.tokens.input} out=${s.tokens.output}  预估费用：$${s.costUsd.toFixed(4)}`);
+  console.log(`Token 累计：in=${s.tokens.input} out=${s.tokens.output} cacheRead=${s.tokens.cacheRead ?? 0} cacheWrite=${s.tokens.cacheWrite ?? 0} total=${s.tokens.totalTokens ?? s.tokens.input + s.tokens.output}  费用：${costEstimated(s.tokens) ? '≈$' : '$'}${s.costUsd.toFixed(4)}${costEstimated(s.tokens) ? '（提供方未上报，按定价表估算）' : '（提供方上报）'}`);
   if (s.planErrors.length) console.log(`计划错误：${s.planErrors.join('；')}`);
   if (s.readbackErrors.length) console.log(`回读错误：${s.readbackErrors.join('；')}`);
   return 0; }
@@ -99,19 +102,14 @@ export function cmdPlan(dir: string, asJson: boolean, taskIds?: string[]): numbe
 async function readApproval(req?: ApprovalRequest): Promise<'y' | 'n'> {
   if (req?.signal?.aborted) return 'n';
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return await new Promise((done) => {
-    let result: 'y' | 'n' = 'n';
-    const cancel = () => rl.close();
+  return await new Promise((done) => { let result: 'y' | 'n' = 'n'; const cancel = () => rl.close();
     req?.signal?.addEventListener('abort', cancel, { once: true });
     rl.once('close', () => { req?.signal?.removeEventListener('abort', cancel); done(result); });
-    const ask = () => rl.question('  允许执行? [y/n/d] ', (ans) => {
-      const key = ans.trim().toLowerCase();
+    const ask = () => rl.question('  允许执行? [y/n/d] ', (ans) => { const key = ans.trim().toLowerCase();
       if (key === 'y' || key === 'n') { result = key; rl.close(); return; }
       if (key === 'd' && req?.worktree) try { console.log(cleanTerminal(worktreePatch(req.worktree).slice(0, 12_000))); } catch (error) { console.log((error as Error).message); }
-      ask();
-    });
-    ask();
-  });
+      ask(); });
+    ask(); });
 }
 export function approvalFingerprint(req: ApprovalRequest): string {
   return digest(JSON.stringify([req.taskId ?? null, req.tool, req.decision.normalized, req.worktree ?? null]));
@@ -160,6 +158,7 @@ export async function cmdRun(dir: string, flags: ParsedArgs['flags']): Promise<n
     console.log(`终止谓词：${res.terminal.done ? '通过 ✓' : '未通过 ✗'}${res.allVerified ? '（全部任务 verified）' : ''}`);
     await cmdApproveMedium(dir, mode === 'interactive' ? 'interactive' : 'deny', !!process.stdin.isTTY); }
   if (res.ok) return 0;
+  if (adapter.refusal && res.outcomes.length && res.outcomes.every((o) => o.status === 'blocked')) return 3;
   return res.errors.some((e) => /严禁重复拉起|异常退出/.test(e)) ? 2 : 1; }
 export async function cmdVerify(dir: string, flags: ParsedArgs['flags']): Promise<number> { const taskId = Array.isArray(flags.task) ? flags.task[0] : typeof flags.task === 'string' ? flags.task : undefined;
   if (taskId) { const planPath = path.join(dir, 'plan.md');
@@ -238,7 +237,7 @@ export async function cmdTui(dir: string, flags: ParsedArgs['flags']): Promise<n
       }, async run(approvalHandler, onEvent, signal) {
         const res = await runFlow(dir, { adapter, config, approvalHandler, onEvent, signal });
         const model = res.outcomes[0]?.tokens.model;
-        const tokens = res.outcomes.reduce<AdapterTokens>((acc, o) => ({ input: acc.input + o.tokens.input, output: acc.output + o.tokens.output, model: acc.model, costUsd: (acc.costUsd ?? 0) + estimateCost(o.tokens, config) }), { input: 0, output: 0, model });
+        const tokens = res.outcomes.reduce<AdapterTokens>((acc, o) => addTokens(acc, o.tokens), { input: 0, output: 0, model });
         return { ok: res.ok, tokens, lines: [`[run] ${res.ok ? '完成' : '未完成'}：${res.outcomes.map((o) => `${o.taskId}=${o.status}`).join(' ') || res.errors[0] || ''}`, ...res.outcomes.map((o) => `  ${o.taskId} ${o.status}${o.reason ? ' — ' + o.reason : ''}`)] };
       },
       async verify() { const v = verifyProject(dir); return { ok: v.ok, lines: [`[verify] ${v.ok ? '通过' : '未通过：' + v.errors.join('；')}`] }; },
@@ -271,17 +270,46 @@ function cmdSetVerify(dir: string, flags: ParsedArgs['flags']): number {
     console.log(record); return 0;
   });
 }
+function auditDirect(dir: string, record: Record<string, unknown>): string { const file = path.join(dir, '.handoff', 'runs', `direct-${new Date().toISOString().replace(/[-:.]/g, '')}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true }); fs.appendFileSync(file, JSON.stringify(record) + '\n'); return file; }
 async function cmdDirect(dir: string, flags: ParsedArgs['flags']): Promise<number> {
-  const write = typeof flags.write === 'string' ? flags.write : undefined;
-  const command = typeof flags.command === 'string' ? flags.command : '';
+  const write = typeof flags.write === 'string' ? flags.write : undefined, command = typeof flags.command === 'string' ? flags.command : '';
   if ((!write && !command.trim()) || (write && command) || (write && typeof flags.content !== 'string'))
     throw new Error('使用 --command 执行只读命令，或使用 --write <路径> --content <内容> 写入一个文件');
   const approvalHandler = createApprovalHandler(String(flags.approval ?? 'interactive'), !!process.stdin.isTTY);
-  const call = write ? { tool: 'write_file', args: { path: write, content: flags.content } } : { tool: 'bash', args: { command } };
-  const result = await new Gate({ approvalHandler }).execute(call, { worktree: dir, projectDir: dir, allowedPaths: write ? [write] : undefined, readOnly: !write });
-  console.log(result.result?.output ?? result.error ?? result.reason);
-  return result.ok ? 0 : 1;
-}
+  if (!write) { const result = await new Gate({ approvalHandler }).execute({ tool: 'bash', args: { command } }, { worktree: dir, projectDir: dir, readOnly: true });
+    console.log(result.result?.output ?? result.error ?? result.reason); return result.ok ? 0 : 1; }
+  if (path.isAbsolute(write) || write.split('/').includes('..') || /[*?[\]]/.test(write)) { console.error(`直连写入边界拒绝：${JSON.stringify(write)}（须为项目内单一、无通配的相对路径；不接受默认路径或多文件写）`); return 1; }
+  const lock = acquireLock(dir, 'project');
+  if (!lock.ok) { console.error(`直连写入被拒绝（项目锁冲突）：${lock.error}`); return 2; }
+  let code = 1;
+  try { const gate = new Gate({ approvalHandler });
+    const result = await gate.execute({ tool: 'write_file', args: { path: write, content: flags.content } }, { worktree: dir, projectDir: dir, allowedPaths: [write], forbiddenPaths: ['plan.md', 'PROGRESS.md', '.handoff/**', 'decisions/**', '.git/**'] });
+    const file = auditDirect(dir, { time: new Date().toISOString(), dir, head: detectGitState(dir).head, tool: 'write_file', target: write,
+      bytes: Buffer.byteLength(String(flags.content)), digest: digest(String(flags.content)), risk: result.risk, reason: result.reason, executed: result.executed, approved: result.ok, error: result.error, audits: gate.audits });
+    console.log(`${result.ok ? '已写入' : '未写入'} ${write} · 审计 ${path.relative(dir, file)}（${result.reason}${result.error ? '：' + result.error : ''}）`);
+    code = result.ok ? 0 : 1;
+  } finally { releaseLock(dir, 'project', { pid: process.pid }); }
+  return code; }
+export interface TriageSuggestion { taskId: string; kind: string; suggestion: string; command: string }
+export function triage(dir: string): { head: string; branch: string; dirty: number; waves: string[][]; suggestions: TriageSuggestion[]; errors: string[] } {
+  const status = collectStatus(dir), plan = status.plan ?? { title: '', preamble: [], tasks: [], raw: '' };
+  const envelopes = planEnvelopes(plan), waves = partitionTasks(envelopes).map((w) => w.map((t) => t.id)), suggestions: TriageSuggestion[] = [];
+  for (const e of envelopes) { const only = e.allowedPaths.length === 1 ? e.allowedPaths[0] : '';
+    if (!validVerification(e.verificationCommand)) suggestions.push({ taskId: e.id, kind: 'set-verify', suggestion: '缺少实际验收命令，派发前必须补齐', command: `set-verify --task ${e.id} --verify '<命令>' --summary '<原因>'` });
+    if (e.deps.length) suggestions.push({ taskId: e.id, kind: 'needs-run', suggestion: `依赖 ${e.deps.join(',')} 未 verified；批次 ${Math.max(1, waves.findIndex((w) => w.includes(e.id)) + 1)}`, command: `run --task ${e.id}` });
+    else if (only && !/[*?]/.test(only) && !path.isAbsolute(only)) suggestions.push({ taskId: e.id, kind: 'isolated-single-file', suggestion: `孤立小改动：唯一允许路径 ${only} 为具体文件；可先只读直连复核，写入须由操作者显式执行`, command: `direct --command "test -e ${only}"` });
+    else suggestions.push({ taskId: e.id, kind: 'needs-run', suggestion: `允许路径为多文件或通配（${e.allowedPaths.join(',')}），必须走 worktree 隔离`, command: `run --task ${e.id}` }); }
+  for (const l of status.locks) suggestions.push({ taskId: l.taskId, kind: l.alive ? 'live-lock' : 'stale-lock', suggestion: l.alive ? `PID ${l.pid} 运行中，切勿重跑` : `PID ${l.pid} 已退出（异常锁），先复核现场`, command: l.alive ? '（等待或取消该作业）' : `recover --task ${l.taskId}` });
+  if (status.git.dirty.length) suggestions.push({ taskId: '-', kind: 'dirty-tree', suggestion: `${status.git.dirty.length} 项未提交改动；执行基线要求 HEAD 与工作树一致`, command: '（由操作者提交或清理）' });
+  return { head: status.git.head, branch: status.git.branch, dirty: status.git.dirty.length, waves, suggestions, errors: [...status.planErrors, ...status.readbackErrors] }; }
+function cmdTriage(dir: string, asJson: boolean): number { const t = triage(dir);
+  if (asJson) { console.log(JSON.stringify(t, null, 2)); return t.suggestions.length ? 0 : 0; }
+  console.log(`分诊现场：${t.branch || '-'}@${t.head || '-'}  未提交 ${t.dirty} 项  批次：${t.waves.map((w, i) => `${i + 1}[${w.join(',')}]`).join(' ') || '(无待执行任务)'}`);
+  for (const s of t.suggestions) console.log(`  ${s.taskId} · ${s.kind} → ${s.suggestion}\n    建议（只输出，不自动执行）：taiyi-bot --dir ${dir} ${s.command}`);
+  if (t.errors.length) console.log(`文档错误：${t.errors.join('；')}`);
+  console.log('分诊为只读建议：不写文件、不建 worktree、永不自动执行写入。');
+  return 0; }
 export async function main(argv: string[]): Promise<number> { let parsed: ParsedArgs;
   try { parsed = parseArgs(argv); } catch (err) { console.error((err as Error).message); return 1; }
   const { command, dir, flags } = parsed;
@@ -289,6 +317,7 @@ export async function main(argv: string[]): Promise<number> { let parsed: Parsed
       case 'help': console.log(HELP); return 0;
       case 'init': return cmdInit(dir);
       case 'direct': return await cmdDirect(dir, flags);
+      case 'triage': return cmdTriage(dir, !!flags.json);
       case 'set-verify': return cmdSetVerify(dir, flags);
       case 'recover': return withDocuments(dir, () => {
         const id = (flags.task as string[] | undefined)?.[0];

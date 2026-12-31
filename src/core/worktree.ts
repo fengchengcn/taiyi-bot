@@ -32,8 +32,7 @@ export function parseIncludeManifest(text: string): Array<{ pattern: string; cop
 function expandPattern(root: string, pattern: string): string[] { if (!pattern.includes('*')) return fs.existsSync(path.join(root, pattern)) ? [pattern] : [];
   const dir = path.dirname(pattern), base = path.basename(pattern), absDir = path.join(root, dir);
   if (!fs.existsSync(absDir)) return [];
-  const re = new RegExp('^' + base.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
-  return fs.readdirSync(absDir).filter((n) => re.test(n)).map((n) => (dir === '.' ? n : path.join(dir, n))); }
+  const re = new RegExp('^' + base.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'); return fs.readdirSync(absDir).filter((n) => re.test(n)).map((n) => (dir === '.' ? n : path.join(dir, n))); }
 export function defaultIncludeManifest(): string { return ['.env', '.env.local', '.env.*', 'copy:node_modules'].join('\n'); }
 function isSymlink(p: string): boolean { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } }
 export function syncWorktreeIncludes(projectDir: string, worktreeDir: string, manifest?: string): { synced: string[]; errors: string[] } { const manifestPath = path.join(projectDir, '.worktreeinclude');

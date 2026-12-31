@@ -7,7 +7,7 @@ import { workerRunReportTemplate } from '../doc/templates.ts';
 import { detectGitState, createWorktree, acquireLock, releaseLock, listLocks, reconcileDrift, commitMatches, git, runCmd, type GitState, type LockInfo, type CmdResult } from './worktree.ts';
 import { Gate, BudgetTracker, CircuitBreaker, defaultExecutor, matchGlob, mergeMediumAudits, type ApprovalHandler, type GateContext, type ToolCall, type GateAudit } from './gate.ts';
 import { testedSnapshot, evidenceLine, evidenceError, worktreePatch, applyPredecessors } from './evidence.ts';
-import { createAdapterForRole, loadConfig, type WorkerAdapter, type WorkerResult, type WorkerHandlers, type AdapterTokens, type AdapterEvent, type TaiyiConfig } from './adapter.ts';
+import { createAdapterForRole, loadConfig, costEstimated, type WorkerAdapter, type WorkerResult, type WorkerHandlers, type AdapterTokens, type AdapterEvent, type TaiyiConfig } from './adapter.ts';
 export const COLD_START_TOKEN_LIMIT = 2500, MAX_CONCURRENCY = 3;
 export interface TaskEnvelope { id: string; title: string; allowedPaths: string[]; forbiddenPaths: string[]; sharedFiles: string[];
   verificationCommand: string; stopCondition: string; budget: { maxToolCalls: number; timeoutSeconds: number }; rollback: string; deps: string[]; }
@@ -55,10 +55,8 @@ export function reconcile(projectDir: string): ReconcileResult { const gitState 
   const errors = [...planErrors, ...progressErrors];
   return { ok: errors.length === 0 && liveLocks.length === 0 && staleLocks.length === 0 && conflicts.length === 0, git: gitState, locks, liveLocks, staleLocks, drift: { current: gitState.head, drifted: drift.drifted, downgraded: drift.downgraded }, conflicts, facts, errors, planErrors, progressErrors, progressDoc: drift.doc ?? progressDoc }; }
 export function recordConflict(doc: ProgressDoc, conflict: ConflictRecord): ProgressDoc { const id = conflict.taskId ?? 'T-00';
-  return { ...doc,
-    active: doc.active.filter((a) => !(a.id === id && a.status === '冲突阻塞')).concat({ id, status: '冲突阻塞', owner: `来源A: ${conflict.sourceA.provenance} / 来源B: ${conflict.sourceB.provenance}`,
-      detail: `${conflict.topic}：${conflict.sourceA.claim} ⟷ ${conflict.sourceB.claim}`,
-    }), }; }
+  return { ...doc, active: doc.active.filter((a) => !(a.id === id && a.status === '冲突阻塞')).concat({ id, status: '冲突阻塞',
+    owner: `来源A: ${conflict.sourceA.provenance} / 来源B: ${conflict.sourceB.provenance}`, detail: `${conflict.topic}：${conflict.sourceA.claim} ⟷ ${conflict.sourceB.claim}` }) }; }
 function staticPrefix(p: string): string { const i = p.search(/[*?]/); return i < 0 ? p : p.slice(0, i); }
 function prefixOverlaps(a: string, b: string): boolean { if (!a || !b || a === b) return true;
   const dir = (x: string) => (x.endsWith('/') ? x : x + '/');
@@ -120,9 +118,7 @@ export async function runVerificationCommand(projectDir: string, task: TaskEnvel
     : { code: 126, stdout: '', stderr: result.error ?? `验证命令未执行：${result.reason}` };
   return { verification, decision: gate.evaluate(call, ctx), result, executed: result.executed, audit: gate.audits }; }
 const tail = (text: string, max = 600): string => (text.length > max ? text.slice(-max) : text);
-export function validVerification(command: string): boolean {
-  return !!command.trim() && !/^(?:true|:|echo|printf)(?:\s|$)/.test(command.trim());
-}
+export function validVerification(command: string): boolean { return !!command.trim() && !/^(?:true|:|echo|printf)(?:\s|$)/.test(command.trim()); }
 export async function executeTask(projectDir: string, task: TaskEnvelope, deps: ExecuteDeps): Promise<TaskRunOutcome> {
   const started = deps.now(), budget = new BudgetTracker({ ...task.budget, now: deps.now });
   const base = { taskId: task.id, envelope: task, verificationCommand: task.verificationCommand, tokens: { input: 0, output: 0 }, toolCalls: 0, durationMs: 0 };
@@ -206,7 +202,7 @@ export async function executeTask(projectDir: string, task: TaskEnvelope, deps: 
     verified = verdict.verified && verification.code === 0 && !!verifierId && verifierId !== implementer && commit === currentHead && testedSnapshot(worktree) === snapshot;
     failure = verified ? undefined : verification.stderr || verification.stdout || verdict.note;
     const record = evidenceLine({ task: task.id, command: task.verificationCommand, code: verification.code, verifier: verifierId,
-      implementer, time: timeISO, base: commit, snapshot, worktree: `.handoff/worktrees/${task.id}`, verified });
+      implementer, time: timeISO, base: commit, snapshot, worktree: `.handoff/worktrees/${task.id}`, verified, usage: workerResult!.tokens, costEstimated: costEstimated(workerResult!.tokens) });
     writeTextAtomic(reportAbs, record + '\n' + rendered(verified ? '已完成' : '待核查', verified ? '[已观测] 验收通过' : '[待验证] ' + verdict.note).replace('待独立核验（未参与实现）', verifierId) +
       (workerNotes ? '\n### Worker 补充\n' + workerNotes.replace(/<!-- taiyi-acceptance/g, '') : ''));
   } catch (err) { failure = (err as Error).message;
@@ -298,6 +294,11 @@ async function runLockedFlow(projectDir: string, opts: RunFlowOptions): Promise<
   for (const id of opts.taskIds ?? []) if (!plan.tasks.some((task) => task.id === id)) errors.push(`未知任务：${id}`);
   for (const task of envelopes) if (!validVerification(task.verificationCommand)) errors.push(`${task.id} 必须提供实际验收命令`);
   if (errors.length) return { ok: false, steps, context, reconcile: rec, envelopes, waves: [], outcomes: [], allVerified: false, terminal: { done: false, reasons: errors, pending: [] }, errors };
+  const refusal = opts.adapter.refusal;
+  if (refusal) { const outcomes: TaskRunOutcome[] = envelopes.map((task) => ({ taskId: task.id, status: 'blocked' as TaskStatus, verified: false, envelope: task,
+      verificationCommand: task.verificationCommand, reason: refusal, tokens: { input: 0, output: 0 }, toolCalls: 0, durationMs: 0 }));
+    errors.push(refusal);
+    return { ok: false, steps, context, reconcile: rec, envelopes, waves: [], outcomes, allVerified: false, terminal: { done: false, reasons: errors, pending: envelopes.map((t) => t.id) }, errors }; }
   if (config.coordinator && envelopes.length && !opts.signal?.aborted) {
     const adapter = createAdapterForRole('coordinator', config), gate = new Gate({ approvalHandler: opts.approvalHandler, now });
     const candidateIds = envelopes.map((t) => t.id);
@@ -374,7 +375,5 @@ function progressVerificationErrors(file: string, plan: PlanDoc, head: string): 
   return [...errors, ...validateProgress(parseProgress(text), new Set(plan.tasks.map((task) => task.id)))];
 }
 function hasDependency(plan: PlanDoc, task: string, target: string, visited = new Set<string>()): boolean {
-  if (visited.has(task)) return false;
-  visited.add(task);
-  return (plan.tasks.find((t) => t.id === task)?.deps ?? []).some((d) => d === target || hasDependency(plan, d, target, visited));
-}
+  if (visited.has(task)) return false; visited.add(task);
+  return (plan.tasks.find((t) => t.id === task)?.deps ?? []).some((d) => d === target || hasDependency(plan, d, target, visited)); }

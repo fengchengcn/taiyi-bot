@@ -200,5 +200,5 @@ bun test
 - 工作树变更保留供人工审阅。项目核验检查命令、退出码、独立核验身份、基线版本与当前工作树快照。L1 FIFO 不决定历史证据是否仍有效。工作树被移除或快照变化后需要重新验收。
 - 阶段归档可精简交接和证据 FIFO，保留计划中的历史依赖指针。复杂前序补丁冲突会停住等待人工裁决。
 - `bun build --compile` 生成的程序可通过宿主环境的 `TAIYI_BUN_EXECUTABLE` 指定可信 Bun 绝对路径。正常运行使用真实 Bun 可执行文件。
-- 目前只有 macOS 沙箱后端。取消和超时回收在同一进程组内的子进程，未证明可回收主动脱离进程组的进程。Pi 的已授权模型会话由宿主上的可信 Pi 进程承载。
-- 代码行数验收已满足。真实模型回合、提供方 Token 计量和进程隔离的剩余验证范围见 [整改报告](docs/reports/codex-remediation.md)。
+- 目前只有 macOS 沙箱后端。取消和超时回收同进程组内全部后代（含孙进程，`tests/process-group.test.ts` 有离线证明）；主动脱离进程组的后代（setsid/nohup 等）不承诺回收，此类逃逸原语在闸门侧一律 HIGH，需人工批准且无启发式孤儿清扫（误杀风险）。Pi 的已授权模型会话由宿主上的可信 Pi 进程承载。
+- Token 计量取提供方上报的精确值（含 cacheRead/cacheWrite/totalTokens 与费用）；提供方未上报费用时按定价表估算并在 UI/status 以 `≈$` 标注。真实 Pi 回合默认关闭，`TAIYI_LIVE_PI=1` 显式开启；隔离边界与剩余验证范围见 [整改报告](docs/reports/codex-remediation.md)。

@@ -11,8 +11,7 @@ export interface WriteResult { ok: boolean; text?: string; lines?: number; level
 export interface PlanPatch { check?: Array<{ id: string; evidenceRef: string }>; uncheck?: string[]; add?: Array<Partial<PlanTask> & { id: string; text: string }> }
 export function waterLevel(lineCount: number): WaterLevel { return lineCount > PROGRESS_LIMITS.hard ? 'red' : lineCount > PROGRESS_LIMITS.safe ? 'yellow' : 'safe'; }
 export function writeTextAtomic(file: string, content: string): void { fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-  fs.writeFileSync(tmp, content, 'utf8'); fs.renameSync(tmp, file); }
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`; fs.writeFileSync(tmp, content, 'utf8'); fs.renameSync(tmp, file); }
 export function applyProgressPatch(doc: ProgressDoc, patch: ProgressPatch): ProgressDoc { const next: ProgressDoc = { handoff: { ...doc.handoff, ...(patch.handoff ?? {}) }, active: doc.active.map((a) => ({ ...a })), evidence: doc.evidence.map((e) => ({ ...e })), constraints: [...doc.constraints], archive: [...doc.archive], raw: doc.raw };
   if (patch.setActive) next.active = patch.setActive.map((a) => ({ ...a }));
   if (patch.removeActive) next.active = next.active.filter((a) => !patch.removeActive!.includes(a.id));
@@ -84,16 +83,11 @@ export function writePlanPatch(projectDir: string, patch: PlanPatch, dryRun = fa
   if (errors.length) return { ok: false, errors, warnings: [] };
   const text = lines.join('\n'); if (!dryRun) writeTextAtomic(file, text);
   return { ok: true, text, errors: [], warnings: [] }; }
-function sameVersion(left: string, right: string): boolean {
-  return left === right || (/^[a-f0-9]{7,64}$/i.test(left) && /^[a-f0-9]{7,64}$/i.test(right) &&
-    (left.startsWith(right) || right.startsWith(left)));
-}
+function sameVersion(left: string, right: string): boolean { return left === right || (/^[a-f0-9]{7,64}$/i.test(left) && /^[a-f0-9]{7,64}$/i.test(right) && (left.startsWith(right) || right.startsWith(left))); }
 export type DocumentChanges = Record<string, string>;
-function transactionPath(dir: string): string {
-  const relative = '.handoff/document-transaction.json', location = realTarget(dir, relative);
+function transactionPath(dir: string): string { const relative = '.handoff/document-transaction.json', location = realTarget(dir, relative);
   if (!location.inside || location.rel !== relative) throw new Error('文档事务控制路径包含符号链接或越界');
-  return path.join(dir, relative);
-}
+  return path.join(dir, relative); }
 export function recoverDocuments(dir: string): void {
   const journal = transactionPath(dir);
   if (!fs.existsSync(journal)) return;
@@ -111,12 +105,9 @@ export function recoverDocuments(dir: string): void {
   for (const [file, text] of entries) writeTextAtomic(path.join(dir, file), text);
   fs.unlinkSync(journal);
 }
-export function publishDocuments(dir: string, changes: DocumentChanges): void {
-  const journal = transactionPath(dir);
+export function publishDocuments(dir: string, changes: DocumentChanges): void { const journal = transactionPath(dir);
   if (fs.existsSync(journal)) throw new Error('已有待恢复文档事务');
-  writeTextAtomic(journal, JSON.stringify(changes));
-  recoverDocuments(dir);
-}
+  writeTextAtomic(journal, JSON.stringify(changes)); recoverDocuments(dir); }
 export function validateReadback(progressText: string, head: string): string[] { const doc = parseProgress(progressText), errors: string[] = [];
   const labels: Record<keyof Handoff, string> = { when: '何时/谁/在哪/交付什么', verified: '已验证/证据/未验证', parallel: '并行/未提交/不可重跑作业', next: '下一步/成功标准/解阻人' };
   for (const key of Object.keys(labels) as (keyof Handoff)[]) if (!doc.handoff[key].trim()) errors.push(`首次接手回读：交接四问缺少「${labels[key]}」`);

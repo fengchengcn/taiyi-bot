@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  MockAdapter, PiAdapter, ClaudeCliAdapter, CodexAdapter, loadConfig, resolveRoleModel, createAdapterForRole, estimateCost, defaultSpawn,
+  MockAdapter, PiAdapter, ClaudeCliAdapter, CodexAdapter, loadConfig, resolveRoleModel, createAdapterForRole, estimateCost, defaultSpawn, readUsage, addTokens, costEstimated,
   PI_FLAGS, TOOL_BRIDGE, PI_VERSION, formatTaskPrompt, type SpawnFn, type WorkerRunContext, type WorkerHandlers,
 } from '../src/core/adapter.ts';
 
@@ -47,7 +47,7 @@ describe('MockAdapter', () => {
     expect(res.toolCalls).toBe(2);
     expect(log[0]).toEqual({ tool: 'write_file', args: { path: 'src/a.txt', content: 'hi' } });
     expect(log[1]).toEqual({ tool: 'bash', args: { command: 'cat src/a.txt' } });
-    expect(res.tokens).toEqual({ input: 400, output: 160, model: 'mock-model' });
+    expect(res.tokens).toEqual({ input: 400, output: 160, totalTokens: 560, model: 'mock-model' });
     expect(events.some((e) => e.type === 'result')).toBe(true);
     const res2 = await adapter.run(ctx(), okGate([]));
     expect(res2.tokens).toEqual(res.tokens); // deterministic
@@ -147,6 +147,59 @@ describe('Pi 1.4.0 JSONL protocol', () => {
     const proc = defaultSpawn(['bash', '-c', 'sleep 5'], { cwd: dir, timeoutMs: 100 });
     expect(await proc.exited).toBe(124);
     expect(proc.timedOut).toBe(true);
+  });
+
+  test('T-10 live capture replays offline: per-message usage accumulates to the provider-reported totals', async () => {
+    const lines = fs.readFileSync(path.join(import.meta.dir, 'fixtures/pi-live-deepseek.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const proc = streamProcess((msg, push, close) => { if (msg.type === 'prompt') { for (const line of lines) push(line); close(); } });
+    const events: any[] = [];
+    const res = await new PiAdapter({ spawn: proc.spawn, model: 'opencode-go/deepseek-v4.1-flash', timeoutMs: 500 }).run(ctx(), { ...okGate([]), emit: (e) => events.push(e) });
+    expect(res.ok).toBe(true);
+    expect(res.toolCalls).toBe(0);
+    expect(res.tokens).toEqual({ input: 601, output: 69, cacheRead: 0, cacheWrite: 0, totalTokens: 670, costUsd: 0.00013155, model: 'opencode-go/deepseek-v4.1-flash' });
+    expect(costEstimated(res.tokens)).toBe(false); // costUsd 由提供方上报，不得回落到定价表
+    const last = events.filter((e) => e.type === 'token').at(-1);
+    expect(last.tokens.totalTokens).toBe(670); // 逐 message 累加与 provider 总一致
+  });
+
+  test('T-10 every PromptDisposition success value is accepted and endpoint/auth env is forwarded', async () => {
+    for (const disposition of ['started', 'queued', 'handled']) {
+      const spawn = fakeSpawn(JSON.stringify({ ...response, data: { disposition } }) + '\n' + JSON.stringify(settled), 0);
+      expect((await new PiAdapter({ spawn }).run(ctx(), okGate([]))).ok).toBe(true);
+    }
+    const previous = { base: process.env.ANTHROPIC_BASE_URL, token: process.env.TAIYI_TEST_AUTH_TOKEN };
+    process.env.ANTHROPIC_BASE_URL = 'https://proxy.example/v1';
+    process.env.TAIYI_TEST_AUTH_TOKEN = 'forwarded-token';
+    try {
+      const proc = streamProcess();
+      await new PiAdapter({ spawn: proc.spawn, timeoutMs: 50 }).run(ctx(), okGate([])).catch(() => { /* timeout expected */ });
+      expect(proc.calls[0].opts.env.ANTHROPIC_BASE_URL).toBe('https://proxy.example/v1');
+      expect(proc.calls[0].opts.env.TAIYI_TEST_AUTH_TOKEN).toBe('forwarded-token');
+    } finally { process.env.ANTHROPIC_BASE_URL = previous.base; process.env.TAIYI_TEST_AUTH_TOKEN = previous.token; }
+  });
+
+  test('T-10 provider usage is metered exactly: rounding, totals, cache fields and estimate flag', () => {
+    expect(readUsage({ input: 10.4, output: 2, cacheRead: 5, cacheWrite: 1, totalTokens: 18, cost: { total: 0.25 } }, 'm')).toEqual({ input: 10, output: 2, cacheRead: 5, cacheWrite: 1, totalTokens: 18, costUsd: 0.25, model: 'm' });
+    const noSplit = readUsage({ input: 3, output: 4 });
+    expect(noSplit).toMatchObject({ input: 3, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 7 });
+    expect(noSplit.costUsd).toBeUndefined();
+    expect(costEstimated(noSplit)).toBe(true); // 提供方未上报 cost → 明确估算
+    expect(addTokens({ input: 1, output: 2, cacheRead: 3, costUsd: 0.5, model: 'a' }, { input: 1, output: 1, cacheWrite: 2, totalTokens: 4, costUsd: 0.25 })).toEqual({ input: 2, output: 3, cacheRead: 3, cacheWrite: 2, totalTokens: 4, costUsd: 0.75, model: 'a' });
+  });
+
+  test('T-10 usage from a failed provider turn is still accumulated before failing closed', async () => {
+    const spawn = fakeSpawn(JSON.stringify(response) + '\n' + JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider failed', usage: { input: 7, output: 3, cost: { total: 0.01 } } } }), 0);
+    const res = await new PiAdapter({ spawn }).run(ctx(), okGate([]));
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('provider failed');
+    expect(res.tokens).toMatchObject({ input: 7, output: 3, costUsd: 0.01 });
+  });
+
+  test('T-10 multiple assistant messages accumulate and costUsd stays provider-reported', async () => {
+    const message = (input: number, output: number, cost: number) => JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', usage: { input, output, totalTokens: input + output, cost: { total: cost } } } });
+    const spawn = fakeSpawn([JSON.stringify(response), message(10, 5, 0.001), message(20, 6, 0.002), JSON.stringify(settled)].join('\n'), 0);
+    const res = await new PiAdapter({ spawn }).run(ctx(), okGate([]));
+    expect(res.tokens).toMatchObject({ input: 30, output: 11, totalTokens: 41, costUsd: 0.003 });
   });
 
   test('Pi native tools are disabled and live session requires explicit approval', async () => {

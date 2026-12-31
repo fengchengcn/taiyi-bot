@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  MockAdapter, PiAdapter, ClaudeCliAdapter, CodexAdapter, loadConfig, resolveRoleModel, createAdapterForRole, estimateCost,
+  MockAdapter, PiAdapter, ClaudeCliAdapter, CodexAdapter, loadConfig, resolveRoleModel, createAdapterForRole, estimateCost, defaultSpawn,
   type SpawnFn, type WorkerRunContext, type WorkerHandlers, type SpawnResult,
 } from '../src/core/adapter.ts';
 import type { GateRunResult } from '../src/core/gate.ts';
@@ -131,6 +131,75 @@ describe('PiAdapter (injectable spawn, no network)', () => {
     expect(res.tokens).toEqual({ input: 5, output: 2, model: undefined });
     expect(log[0].tool).toBe('read_file');
   }, 5000);
+
+  test('R2-I3 defaultSpawn timeoutMs kills hung child process and returns timeout status', async () => {
+    const started = Date.now();
+    const proc = defaultSpawn(['bash', '-c', 'sleep 5'], { cwd: dir, timeoutMs: 100 });
+    const code = await proc.exited;
+    const elapsed = Date.now() - started;
+    expect(code).toBe(124);
+    expect(proc.timedOut).toBe(true);
+    expect(elapsed).toBeLessThan(1500);
+  }, 4000);
+
+  test('R2-I3 PiAdapter timeout kills hanging process and returns timeout error promptly', async () => {
+    let kills = 0;
+    const spawn: SpawnFn = () => {
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
+      return { stdout, stderr: '', exited: new Promise<number>(() => { /* hang */ }), stdin: { write: () => 0, end: () => {} }, kill: () => { kills++; try { ctrl.close(); } catch { /* closed */ } } };
+    };
+    const started = Date.now();
+    const res = await new PiAdapter({ spawn, timeoutMs: 60 }).run(ctx(), okGate([]));
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('超时');
+    expect(kills).toBe(1);
+    expect(Date.now() - started).toBeLessThan(800);
+  }, 2000);
+
+  test('R2-I3 PiAdapter kills long-lived process immediately when a tool is denied', async () => {
+    let kills = 0; const enc = new TextEncoder();
+    const spawn: SpawnFn = () => ({
+      stdout: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(JSON.stringify({ type: 'tool_call', id: 'x', tool: 'bash', args: { command: 'rm -rf x' } }) + '\n')); } }),
+      stderr: '', exited: new Promise<number>(() => { /* hang */ }), stdin: { write: () => 0, end: () => {} }, kill: () => { kills++; },
+    });
+    const deny: GateRunResult = { ok: false, risk: 'high', reason: 'high', executed: false, denied: true, error: '权限闸门拒绝：原因：禁止' };
+    const started = Date.now();
+    const res = await new PiAdapter({ spawn, timeoutMs: 5000 }).run(ctx(), { callTool: async () => deny, writeReport: () => {} });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('权限闸门拒绝');
+    expect(kills).toBe(1);
+    expect(Date.now() - started).toBeLessThan(600);
+  }, 2000);
+
+  test('R2-I3 PiAdapter returns on result event and kills still-running child', async () => {
+    let kills = 0, ends = 0; const enc = new TextEncoder();
+    const spawn: SpawnFn = () => ({
+      stdout: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(JSON.stringify({ type: 'result', ok: true, result: 'done', usage: { input_tokens: 2, output_tokens: 1 } }) + '\n')); } }),
+      stderr: '', exited: new Promise<number>(() => { /* never exits */ }), stdin: { write: () => 0, end: () => { ends++; } }, kill: () => { kills++; },
+    });
+    const started = Date.now();
+    const res = await new PiAdapter({ spawn, timeoutMs: 5000 }).run(ctx(), okGate([]));
+    expect(res.ok).toBe(true);
+    expect(res.summary).toBe('done');
+    expect(kills).toBe(1);
+    expect(ends).toBe(1);
+    expect(Date.now() - started).toBeLessThan(800);
+  }, 2000);
+
+  test('R2-I3 CliAdapter timeout kills hanging process', async () => {
+    let kills = 0;
+    const spawn: SpawnFn = () => ({
+      stdout: new ReadableStream<Uint8Array>({ start() { /* never emits */ } }), stderr: '', exited: new Promise<number>(() => { /* hang */ }),
+      stdin: { write: () => 0, end: () => {} }, kill: () => { kills++; },
+    });
+    const started = Date.now();
+    const res = await new ClaudeCliAdapter({ spawn, timeoutMs: 60 }).run(ctx(), okGate([]));
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('超时');
+    expect(kills).toBe(1);
+    expect(Date.now() - started).toBeLessThan(800);
+  }, 2000);
 
   test('default command is pi --mode rpc; missing binary produces clear error', async () => {
     const calls: any[] = [];

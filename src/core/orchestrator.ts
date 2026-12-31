@@ -5,7 +5,7 @@ import { parsePlan, parseProgress, readFirstNLines, estimateTokens, validatePlan
 import { writeProgress, writePlanPatch, writeTextAtomic, archivePhase, validateReadback, applyProgressPatchAuto, type ProgressPatch, type WriteResult } from '../doc/writer.ts';
 import { workerRunReportTemplate } from '../doc/templates.ts';
 import { detectGitState, createWorktree, acquireLock, releaseLock, listLocks, reconcileDrift, commitMatches, git, runCmd, type GitState, type LockInfo, type CmdResult } from './worktree.ts';
-import { Gate, BudgetTracker, CircuitBreaker, defaultExecutor, matchGlob, type ApprovalHandler, type GateContext, type ToolCall, type GateAudit } from './gate.ts';
+import { Gate, BudgetTracker, CircuitBreaker, defaultExecutor, matchGlob, mergeMediumAudits, type ApprovalHandler, type GateContext, type ToolCall, type GateAudit } from './gate.ts';
 import { loadConfig, type WorkerAdapter, type WorkerResult, type WorkerHandlers, type AdapterTokens, type AdapterEvent, type TaiyiConfig } from './adapter.ts';
 export const COLD_START_TOKEN_LIMIT = 2500, MAX_CONCURRENCY = 3;
 export interface TaskEnvelope { id: string; title: string; allowedPaths: string[]; forbiddenPaths: string[]; sharedFiles: string[];
@@ -137,8 +137,14 @@ export async function executeTask(projectDir: string, task: TaskEnvelope, deps: 
     emit: (ev) => deps.onEvent?.(task.id, ev), };
   const prompt = truncateToTokens([deps.contextText, `[当前任务] ${task.id} · ${task.title}`].join('\n'), COLD_START_TOKEN_LIMIT).text;
   let workerResult: WorkerResult;
-  try { workerResult = await deps.adapter.run({ taskId: task.id, worktree: wt.path, projectDir, prompt, reportPath: reportAbs, envelope: { id: task.id, title: task.title, allowedPaths: task.allowedPaths, forbiddenPaths: task.forbiddenPaths, verificationCommand: task.verificationCommand, stopCondition: task.stopCondition, budget: { maxToolCalls: budget.maxToolCalls, timeoutSeconds: budget.timeoutSeconds } } }, handlers);
-  } catch (err) { workerResult = { ok: false, summary: '', error: (err as Error).message, tokens: { input: 0, output: 0 }, toolCalls: 0 }; }
+  const ac = new AbortController(), timeoutResult: WorkerResult = { ok: false, summary: '', error: `任务超时（>${task.budget.timeoutSeconds}s），中止`, tokens: { input: 0, output: 0 }, toolCalls: 0 };
+  let timedOut = false, timeoutTimer: any;
+  const timeoutP = new Promise<WorkerResult>((resolve) => { const arm = (ms: number) => { timeoutTimer = setTimeout(() => { const rem = budget.remainingMs(); if (rem > 0) { arm(rem); return; } timedOut = true; resolve(timeoutResult); ac.abort(); }, Math.max(1, ms)); }; arm(budget.remainingMs()); });
+  try { workerResult = await Promise.race([
+      deps.adapter.run({ taskId: task.id, worktree: wt.path, projectDir, prompt, reportPath: reportAbs, signal: ac.signal, envelope: { id: task.id, title: task.title, allowedPaths: task.allowedPaths, forbiddenPaths: task.forbiddenPaths, verificationCommand: task.verificationCommand, stopCondition: task.stopCondition, budget: { maxToolCalls: budget.maxToolCalls, timeoutSeconds: budget.timeoutSeconds } } }, handlers).catch((err) => ({ ok: false, summary: '', error: (err as Error).message, tokens: { input: 0, output: 0 }, toolCalls: 0 } as WorkerResult)),
+      timeoutP]);
+    if (timedOut) workerResult = timeoutResult;
+  } catch (err) { workerResult = { ok: false, summary: '', error: (err as Error).message, tokens: { input: 0, output: 0 }, toolCalls: 0 }; } finally { clearTimeout(timeoutTimer); }
   const verifyRun = await runVerificationCommand(projectDir, task, { worktree: wt.path, approvalHandler: deps.approvalHandler, timeoutMs: Math.max(1000, Math.min(task.budget.timeoutSeconds * 1000, 120_000)), now: deps.now });
   const verification = verifyRun.verification;
   const commit = git(wt.path, ['rev-parse', '--short=7', 'HEAD']).stdout.trim() || wt.base, currentHead = detectGitState(projectDir).head;
@@ -159,6 +165,7 @@ export async function executeTask(projectDir: string, task: TaskEnvelope, deps: 
     })); }
   releaseLock(projectDir, task.id);
   return { taskId: task.id, status, verified, envelope: task, worktree: wt.path, commit, reportPath: reportAbs, evidenceRef: reportRel, workerResult, verification, verificationCommand: task.verificationCommand, reason, conflict, verifierId, tokens: workerResult.tokens, toolCalls: workerResult.toolCalls, durationMs: deps.now() - started, audits: [...gate.audits, ...verifyRun.audit] }; }
+/** projectDir 可选：传入时额外校验已勾选任务的证据文件存在与 PROGRESS 版本一致；runFlow 必传。 */
 export function terminationPredicate(plan: PlanDoc, outcomes: TaskRunOutcome[], head: string, selectedIds?: string[], projectDir?: string): { done: boolean; reasons: string[]; pending: string[] } { const reasons: string[] = [], pending: string[] = [], byId = new Map(outcomes.map((o) => [o.taskId, o]));
   const progressDoc = projectDir && fs.existsSync(path.join(projectDir, 'PROGRESS.md')) ? parseProgress(fs.readFileSync(path.join(projectDir, 'PROGRESS.md'), 'utf8')) : null;
   for (const t of plan.tasks) { if (selectedIds && !selectedIds.includes(t.id)) continue;
@@ -244,7 +251,9 @@ export async function runFlow(projectDir: string, opts: RunFlowOptions): Promise
     outcomes.push(...await runPool(runnable, limit, (task) => executeTask(projectDir, task, { adapter: opts.adapter, approvalHandler: opts.approvalHandler, breaker, verifier, now, contextText: context.text, baseRef: opts.baseRef, worktreeEnv: opts.worktreeEnv, onEvent: opts.onEvent }))); }
   steps.push('verify', 'handoff');
   const mediumAudits = outcomes.flatMap((o) => o.audits ?? []).filter((a) => a.risk === 'medium' && a.approved === undefined);
-  if (mediumAudits.length) { const auditDir = path.join(projectDir, '.handoff', 'audits'); fs.mkdirSync(auditDir, { recursive: true }); fs.writeFileSync(path.join(auditDir, 'medium.json'), JSON.stringify(mediumAudits, null, 2)); }
+  if (mediumAudits.length) { const auditDir = path.join(projectDir, '.handoff', 'audits'), auditFile = path.join(auditDir, 'medium.json'); fs.mkdirSync(auditDir, { recursive: true });
+    let existing: GateAudit[] = []; try { const parsed = JSON.parse(fs.readFileSync(auditFile, 'utf8')); if (Array.isArray(parsed)) existing = parsed; } catch { /* none */ }
+    fs.writeFileSync(auditFile, JSON.stringify(mergeMediumAudits(existing, mediumAudits), null, 2)); }
   const handoffRes = await handoff(projectDir, outcomes, { phase: opts.phase, summary: opts.summary, now });
   const updatedPlan = parsePlan(fs.readFileSync(planPath, 'utf8')), terminal = terminationPredicate(updatedPlan, outcomes, detectGitState(projectDir).head, opts.taskIds, projectDir);
   errors.push(...handoffRes.errors, ...terminal.reasons);

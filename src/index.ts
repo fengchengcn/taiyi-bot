@@ -9,7 +9,7 @@ import { defaultPlanTemplate, EMPTY_PROGRESS } from './doc/templates.ts';
 import { detectGitState, listLocks, git } from './core/worktree.ts';
 import { runFlow, verifyProject, planEnvelopes, partitionTasks, runVerificationCommand, type RunFlowOptions } from './core/orchestrator.ts';
 import { MockAdapter, createAdapterForRole, loadConfig, estimateCost, type MockStep, type WorkerAdapter, type AdapterDeps, type AdapterTokens } from './core/adapter.ts';
-import type { ApprovalHandler, ApprovalRequest } from './core/gate.ts';
+import { Gate, mergeMediumAudits, type ApprovalHandler, type ApprovalRequest } from './core/gate.ts';
 import { runTui } from './ui/App.ts';
 const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
 用法: taiyi-bot [--dir <项目目录>] <命令> [选项]
@@ -168,9 +168,13 @@ export async function cmdApproveMedium(dir: string, mode: string, tty: boolean):
   if (mode === 'interactive' && tty) approved = await readApproval() === 'y';
   else if (mode !== 'allow') { console.log('未批量审批（保留待审批记录；可运行 taiyi-bot --dir <项目> approve-medium，或 run --approval allow）'); return 0; }
   if (!approved) { console.log('已拒绝批量审批（记录保留）'); return 0; }
-  const out = audits.map((a) => ({ ...a, approved: true, approvedAt: new Date().toISOString() }));
+  const gate = new Gate(); for (const a of audits) gate.audits.push({ ...a, risk: a.risk ?? 'medium', action: a.action ?? 'executed' });
+  gate.approveMediumBatch();
+  const approvedAt = new Date().toISOString(), out = gate.audits.map((a) => ({ ...a, approved: true, approvedAt }));
+  const approvedFile = path.join(dir, '.handoff', 'audits', 'medium-approved.json');
+  let prior: any[] = []; try { if (fs.existsSync(approvedFile)) prior = JSON.parse(fs.readFileSync(approvedFile, 'utf8')); } catch { /* ignore */ }
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(path.join(dir, '.handoff', 'audits', 'medium-approved.json'), JSON.stringify(out, null, 2));
+  fs.writeFileSync(approvedFile, JSON.stringify(mergeMediumAudits(Array.isArray(prior) ? prior : [], out), null, 2));
   fs.rmSync(file, { force: true });
   console.log(`已批量审批 ${out.length} 项中危操作 → .handoff/audits/medium-approved.json`);
   return 0; }

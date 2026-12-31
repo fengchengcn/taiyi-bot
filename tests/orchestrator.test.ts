@@ -749,6 +749,47 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
   });
 });
 
+describe('R2 fixes: adapter timeout/abort and medium audit merge', () => {
+  test('R2-I3 runFlow enforces task timeout over adapter.run and aborts signal', async () => {
+    initRepo({ 'plan.md': makePlan([T('T-01', '挂起', 'allowed=src/a.txt · verify=true · timeout=1')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    let aborted = false;
+    const adapter: WorkerAdapter = {
+      name: 'hang',
+      run: (ctx) => new Promise((resolve) => { ctx.signal?.addEventListener('abort', () => { aborted = true; resolve({ ok: false, summary: '', error: 'aborted', tokens: { input: 0, output: 0 }, toolCalls: 0 }); }); }),
+    };
+    const t0 = Date.now();
+    const res = await runFlow(dir, { adapter });
+    const elapsed = Date.now() - t0;
+    const o = res.outcomes[0];
+    expect(aborted).toBe(true);
+    expect(elapsed).toBeLessThan(4000);
+    expect(o.status).toBe('budget_exhausted');
+    expect(o.reason).toContain('任务超时');
+    expect(res.ok).toBe(false);
+  }, 8000);
+
+  test('R2-6 runFlow merges new medium audits with historical pending records', async () => {
+    initRepo({ 'plan.md': makePlan([T('T-01', '中危写入', 'allowed=src/** · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    const auditDir = path.join(dir, '.handoff/audits');
+    fs.mkdirSync(auditDir, { recursive: true });
+    const historical = { time: '2026-01-01T00:00:00.000Z', taskId: 'T-00', tool: 'bash', risk: 'medium', action: 'executed', summary: 'historical cmd', reason: 'hist' };
+    fs.writeFileSync(path.join(auditDir, 'medium.json'), JSON.stringify([historical]));
+    const adapter = new MockAdapter({ script: { 'T-01': [{ write: { path: 'src/a.txt', content: 'x' } }] } });
+    const res = await runFlow(dir, { adapter });
+    expect(res.mediumAudits?.length).toBe(1);
+    const merged = JSON.parse(fs.readFileSync(path.join(auditDir, 'medium.json'), 'utf8'));
+    expect(merged.length).toBe(2);
+    expect(merged.some((a: any) => a.summary === 'historical cmd')).toBe(true);
+    expect(merged.some((a: any) => a.summary.includes('src/a.txt'))).toBe(true);
+    // a follow-up run with nothing left to do does not overwrite the pending list either
+    const res2 = await runFlow(dir, { adapter: new MockAdapter() });
+    expect(res2.ok).toBe(true);
+    const still = JSON.parse(fs.readFileSync(path.join(auditDir, 'medium.json'), 'utf8'));
+    expect(still.length).toBe(2);
+    expect(still.some((a: any) => a.summary === 'historical cmd')).toBe(true);
+  });
+});
+
 describe('watermark auto archive on handoff', () => {
   test('red-line PROGRESS triggers archivePhase then slim rewrite', async () => {
     const n = 90;

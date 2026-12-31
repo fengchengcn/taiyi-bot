@@ -53,7 +53,11 @@ export function applyProgressPatchAuto(projectDir: string, patch: ProgressPatch,
   if (res.ok || !res.needsArchive || opts.autoArchive === false) return res;
   const planFile = path.join(projectDir, 'plan.md'), plan = fs.existsSync(planFile) ? parsePlan(fs.readFileSync(planFile, 'utf8')) : null;
   const arch = archivePhase(projectDir, { phase: 'auto', summary: `水位线自动归档：${opts.summary ?? ''}`, acceptedTasks: plan?.tasks.map((t) => t.id) });
-  return arch.ok ? writeProgress(projectDir, patch, opts) : res; }
+  if (!arch.ok) return res;
+  if (!plan) return writeProgress(projectDir, patch, opts);
+  const kept = new Set(parsePlan(fs.readFileSync(planFile, 'utf8')).tasks.map((t) => t.id));
+  const filtered: ProgressPatch = { ...patch, addActive: patch.addActive?.filter((a) => kept.has(a.id)), setActive: patch.setActive?.filter((a) => kept.has(a.id)), addEvidence: patch.addEvidence?.filter((e) => kept.has(e.taskId)), setEvidence: patch.setEvidence?.filter((e) => kept.has(e.taskId)) };
+  return writeProgress(projectDir, filtered, opts); }
 export function applyPlanPatch(plan: PlanDoc, patch: PlanPatch): { plan: PlanDoc; lines: string[]; errors: string[] } { const errors: string[] = [], lines = plan.raw.split('\n'), tasks = plan.tasks.map((t) => ({ ...t, meta: { ...t.meta } })), byId = new Map(tasks.map((t) => [t.id, t]));
   for (const c of patch.check ?? []) { const task = byId.get(c.id);
     if (!task) { errors.push(`勾选失败：不存在任务 ${c.id}（悬空引用）`); continue; }

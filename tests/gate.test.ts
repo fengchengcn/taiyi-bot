@@ -308,17 +308,87 @@ describe('B2 write-boundary bypasses: cp/mv/install/ln and tar/unzip/make', () =
     ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
   });
 
-  test('tar/unzip/make default HIGH unless -C/-d/--directory parsed and inside allowedPaths', () => {
+  test('tar/unzip default HIGH unless -C/-d/--directory parsed and inside allowedPaths; make always HIGH', () => {
     for (const c of [
       'tar -C /etc -xf /tmp/x.tar', 'tar --directory=/etc -xf /tmp/x.tar', 'tar -xf /tmp/x.tar', 'tar -C . -xf /tmp/x.tar',
       'tar -C /tmp/evil --to-command=sh -xf x.tar', 'unzip /tmp/x.zip -d /etc', 'unzip -d /etc /tmp/x.zip',
       'unzip /tmp/x.zip', 'unzip -o /tmp/x.zip', 'make -C /tmp/evil install', 'make -C /etc test', 'make install', 'make',
+      'make -C src/pkg', 'make -C src/pkg test', 'make -C src/pkg -f ../out/evil.mk', 'make -f Makefile', 'make --file=Makefile',
+      'make -I /tmp/evil', 'make --include-dir /tmp',
     ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
     for (const c of [
       'tar -C src/out -xf /tmp/x.tar', 'tar --directory=src/out -xf /tmp/x.tar',
-      'unzip /tmp/x.zip -d src/out', 'unzip -d src/out /tmp/x.zip', 'make -C src/pkg test',
+      'tar -C src/out -C sub -xf /tmp/x.tar', 'tar -C src/out -cf src/out/a.tar .',
+      'tar -C src/out -cf archive.tgz .', 'tar -C src/out -cf', 'tar -czf archive.tgz src',
+      'unzip /tmp/x.zip -d src/out', 'unzip -d src/out /tmp/x.zip',
     ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
     expect(bashRisk('unzip -l /tmp/x.zip')).toBe('low');
+  });
+
+  test('R2-B2 tar resolves every -C in order; escapes and executable options are HIGH', () => {
+    for (const c of [
+      'tar -C src/out -f evil.tar -C ../../../../.. -x',
+      'tar -C src/out -C ../../../../.. -xf /tmp/x.tar',
+      'tar -C src/out -C /etc -xf /tmp/x.tar',
+      'tar -C /etc -C src/out -xf /tmp/x.tar',
+      'tar -F script.sh -C src/out -xf /tmp/x.tar',
+      'tar --new-volume-script=sh -C src/out -xf /tmp/x.tar',
+      'tar --rsh-command=ssh -C src/out -xf /tmp/x.tar',
+      'tar --info-script=sh -C src/out -xf /tmp/x.tar',
+      'tar --to-command=sh -C src/out -xf /tmp/x.tar',
+      'tar --use-compress-program=sh -C src/out -xf /tmp/x.tar',
+      'tar -I prog -C src/out -xf /tmp/x.tar',
+      'tar -P -C src/out -xf /tmp/x.tar',
+      'tar --absolute-names -C src/out -xf /tmp/x.tar',
+      'tar -C src/out -cf PROGRESS.md .',
+      'tar -C src/out -cf ../evil.tar .',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of [
+      'tar -C src/out -C sub -xf /tmp/x.tar',
+      'tar --directory=src/out --directory=sub -xf /tmp/x.tar',
+      'tar -x -C src/out -C sub -f /tmp/x.tar',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    expect(bashRisk('tar -tf /tmp/x.tar')).toBe('low');
+  });
+
+  test('R2-B2 make is always HIGH and Gate refuses to execute recipe commands', async () => {
+    expect(bashRisk('make -C src/pkg')).toBe('high');
+    const gate = new Gate(); let calls = 0;
+    const res = await gate.execute({ tool: 'bash', args: { command: 'make -C src/pkg' } }, ctx, () => { calls++; return { ok: true }; });
+    expect(res.risk).toBe('high');
+    expect(res.denied).toBe(true);
+    expect(res.executed).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  test('R2-1 directory targets expand basename and protect PROGRESS/plan', () => {
+    const wide = { ...ctx, allowedPaths: ['**'] };
+    expect(evalCommand('cp src/PROGRESS.md .', wide).risk).toBe('high');
+    expect(evalCommand('mv src/PROGRESS.md .', wide).risk).toBe('high');
+    expect(evalCommand('mv PROGRESS.md .', wide).risk).toBe('high');
+    expect(evalCommand('cp src/a.ts .', wide).risk).toBe('medium');
+    expect(evalCommand('cp src/a.ts src/', wide).risk).toBe('medium');
+  });
+
+  test('R2-B2 zip output path and sources are boundary checked', () => {
+    for (const c of ['zip ../evil.zip src/a.ts', 'zip /tmp/evil.zip src/a.ts', 'zip PROGRESS.md src/a.ts', 'zip -m src/out/a.zip src/a.ts']) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['zip src/out/a.zip src/a.ts', 'zip -r src/out/a.zip src']) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    expect(bashRisk('zip')).toBe('high');
+  });
+
+  test('R2-B2 package manager install targets outside boundary or global are HIGH', () => {
+    for (const c of [
+      'npm install --prefix /tmp/evil x', 'npm install --prefix=/tmp/evil x', 'npm --prefix /tmp/evil install x',
+      'npm install --dir /tmp/evil', 'npm install --cwd /tmp/evil', 'pnpm install --dir /tmp/evil',
+      'yarn install --cwd /tmp/evil', 'bun install --cwd /tmp/evil', 'bun add --cwd /tmp/evil pkg',
+      'npm install -g pkg', 'npm install --location=global pkg',
+      'pip install --target /tmp/evil x', 'pip install --target=/tmp/evil x', 'pip install --prefix /tmp/evil x',
+      'pip install -t /tmp/evil x', 'pip install -t/tmp/evil x', 'pip install --user x',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of [
+      'npm install --prefix src/out x', 'pnpm --dir src/out install', 'bun install --cwd src/out',
+      'pip install --target src/out requests', 'pip install -t src/out requests', 'npm install', 'bun install', 'pip install requests',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
   });
 
   test('Gate refuses cp -t into project root without executing', async () => {

@@ -173,6 +173,30 @@ describe('CLI', () => {
     expect(fs.existsSync(path.join(wt, 'src/mark.txt'))).toBe(true);
   });
 
+  test('R2-6 approve-medium merges historical pending records and approves them via Gate API', async () => {
+    sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/** · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
+    sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
+    const auditDir = path.join(dir, '.handoff/audits');
+    fs.mkdirSync(auditDir, { recursive: true });
+    fs.writeFileSync(path.join(auditDir, 'medium.json'), JSON.stringify([{ time: '2026-01-01T00:00:00.000Z', taskId: 'T-00', tool: 'bash', risk: 'medium', action: 'executed', summary: 'history cmd', reason: 'hist' }]));
+    const scriptPath = path.join(dir, 's.json');
+    fs.writeFileSync(scriptPath, JSON.stringify({ 'T-01': [{ write: { path: 'src/a.txt', content: 'a' } }] }));
+    const r = await run(['--dir', dir, 'run', '--mock', '--script', scriptPath]);
+    expect(r.code).toBe(0);
+    const pending = JSON.parse(fs.readFileSync(path.join(auditDir, 'medium.json'), 'utf8'));
+    expect(pending.length).toBe(2);
+    expect(pending.some((a: any) => a.summary === 'history cmd')).toBe(true);
+    const ap = await run(['--dir', dir, 'approve-medium', '--approval', 'allow']);
+    expect(ap.code).toBe(0);
+    expect(fs.existsSync(path.join(auditDir, 'medium.json'))).toBe(false);
+    const approved = JSON.parse(fs.readFileSync(path.join(auditDir, 'medium-approved.json'), 'utf8'));
+    expect(approved.length).toBe(2);
+    expect(approved.every((a: any) => a.approved === true && a.approvedAt)).toBe(true);
+    expect(approved.some((a: any) => a.summary === 'history cmd')).toBe(true);
+  });
+
   test('tui command prints one snapshot in non-TTY and exits 0', () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
     fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=true\n`);

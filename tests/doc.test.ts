@@ -244,6 +244,26 @@ describe('archive compression', () => {
     expect(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8').split('\n').length - 1).toBeLessThanOrEqual(100);
   });
 
+  test('R2-5 applyProgressPatchAuto filters references to tasks removed by archive before retry', () => {
+    const n = 90;
+    const taskLines = [`- [x] T-01 · done · allowed=src/** · verify=true · evidence=.handoff/runs/T-01.md`,
+      ...Array.from({ length: n - 1 }, (_, i) => `- [ ] T-${String(i + 2).padStart(2, '0')} · task ${i + 2} · allowed=src/** · verify=true`)].join('\n');
+    setupProject(`# Demo\n\n## 任务\n\n${taskLines}\n`);
+    const rows = Array.from({ length: n }, (_, i) => `| T-${String(i + 1).padStart(2, '0')} | 进行中 | w | d |`).join('\n');
+    fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS.replace('| :--- | :--- | :--- | :--- |', `| :--- | :--- | :--- | :--- |\n${rows}`));
+    const res = applyProgressPatchAuto(dir, {
+      setEvidence: [{ taskId: 'T-01', tag: '[已观测]', commit: 'abc1234', time: 't', author: 'a', path: '.handoff/runs/T-01.md', summary: 's' }],
+      addActive: [{ id: 'T-01', status: '阻塞', owner: 'w', detail: 'd' }],
+    }, { summary: '归档后重试' });
+    expect(res.ok).toBe(true);
+    const plan = parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8'));
+    expect(plan.tasks.some((t) => t.id === 'T-01')).toBe(false);
+    const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
+    expect(doc.evidence.length).toBe(0);
+    expect(doc.active.length).toBe(0);
+    expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(true);
+  });
+
   test('S5 archivePhase validates slimmed PROGRESS via writeProgressDoc and refuses invalid leftovers', () => {
     setupProject();
     const active = Array.from({ length: 20 }, (_, i) => ({ id: `T-${String(i + 1).padStart(2, '0')}`, status: '进行中', owner: 'w', detail: 'd' }));

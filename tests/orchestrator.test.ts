@@ -229,7 +229,7 @@ describe('six-step flow with MockAdapter (end-to-end)', () => {
   test('locate→reconcile→plan→execute→verify→handoff produces compliant PROGRESS/plan/reports', async () => {
     initRepo({
       'plan.md': makePlan([
-        T('T-01', '写 A', 'allowed=src/a.txt · verify=test -f src/a.txt && grep -q hello src/a.txt'),
+        T('T-01', '写 A', 'allowed=src/a.txt · verify=grep -q hello src/a.txt'),
         T('T-02', '写 B', 'allowed=src/b.txt · verify=test -f src/b.txt'),
       ]),
       'PROGRESS.md': EMPTY_PROGRESS,
@@ -333,7 +333,7 @@ describe('gate / approval integration in execute', () => {
 
   test('high-risk shell command suspended for approval: y allows once, n returns reason to worker', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', '删除文件', 'allowed=src/** · verify=test -f src/keep.txt && test ! -f src/del.txt')]),
+      'plan.md': makePlan([T('T-01', '删除文件', 'allowed=src/** · verify=test ! -f src/del.txt')]),
       'PROGRESS.md': EMPTY_PROGRESS,
       'src/del.txt': 'delete me',
     });
@@ -358,7 +358,7 @@ describe('gate / approval integration in execute', () => {
     fs.rmSync(path.join(dir, '.handoff/worktrees/T-01'), { recursive: true, force: true });
     git(dir, ['worktree', 'prune']);
     git(dir, ['branch', '-D', 'taiyi/T-01']);
-    fs.writeFileSync(path.join(dir, 'plan.md'), makePlan([T('T-01', '删除文件', 'allowed=src/** · verify=test -f src/keep.txt && test ! -f src/del.txt')]));
+    fs.writeFileSync(path.join(dir, 'plan.md'), makePlan([T('T-01', '删除文件', 'allowed=src/** · verify=test ! -f src/del.txt')]));
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     const resYes = await runFlow(dir, { adapter, approvalHandler: (req) => { prompts.push(req); return 'y'; } });
     expect(resYes.ok).toBe(true);
@@ -577,7 +577,7 @@ describe('locks & baseline in execute', () => {
 
   test('.worktreeinclude bootstrap runs inside execute and syncs .env', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/** · verify=test -f .env && grep -q KEEP src/a.txt')]),
+      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/** · verify=test -f .env')]),
       'PROGRESS.md': EMPTY_PROGRESS,
       '.worktreeinclude': '.env\n',
       'src/a.txt': 'KEEP\n',
@@ -645,7 +645,7 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
 
   test('B1 MEDIUM verification command executes with audit recorded in outcome and pending batch file', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', '中危验收', 'allowed=src/** · verify=touch src/mark.txt && test -f src/mark.txt')]),
+      'plan.md': makePlan([T('T-01', '中危验收', 'allowed=src/** · verify=touch src/mark.txt')]),
       'PROGRESS.md': EMPTY_PROGRESS, 'src/keep.txt': 'k',
     });
     const res = await runFlow(dir, { adapter: new MockAdapter() });

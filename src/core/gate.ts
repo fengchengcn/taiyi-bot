@@ -70,28 +70,36 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
       i += op === '>>' ? 2 : 1; pendingRedirect = op; continue; }
     cur += c; inToken = true; }
   if (quote) return { segments, error: `未闭合引号 ${quote}` }; flushSegment(); return { segments }; }
-const LOW_CMDS = new Set(['ls','pwd','cat','head','tail','less','grep','egrep','fgrep','rg','wc','true','false','date','which','type','uname','whoami','id','hostname','sleep','test','[','stat','file','du','sort','uniq','cut','jq','base64','diff','cmp','tree','realpath','dirname','basename','printenv','printf','echo','awk','sed','find']);
-const HIGH_CMDS = new Set(['sudo','su','rm','rmdir','unlink','shred','dd','mkfs','fdisk','parted','chmod','chown','kill','pkill','killall','shutdown','reboot','mount','umount','truncate','nc','ncat','netcat','ssh','scp','rsync','sftp','ftp','telnet','eval','exec','source','.','bash','sh','zsh','dash','fish','python','python3','node','nodejs','deno','ruby','perl','php']);
+const LOW_SAFE = new Set(['ls','pwd','cat','head','tail','wc','grep','egrep','fgrep','echo','printf','true','false','uname','whoami','id','stat','du','cut','uniq','jq','base64','diff','cmp','realpath','dirname','basename','printenv','sleep','test','which','type','seq']);
 const CLOUD_CMDS = new Set(['aws','gcloud','az','doctl','flyctl','fly','heroku','railway','vercel','netlify','wrangler','firebase','terraform','pulumi','kubectl','helm','docker','podman','serverless','sam','cdk','gh']);
 const PAID_HINTS = /api\.openai\.com|api\.anthropic\.com|stripe\.com|billing|replicate\.com|api\.cohere|elevenlabs|huggingface\.co\/api|paid|purchase|charge/i;
-const SCRIPT_WRITE_HINTS = /writeFile|writeFileSync|appendFile|createWriteStream|fs\.write|open\s*\([^)]*['"](?:w|a|w\+|a\+|r\+)|write_text|write_bytes|os\.remove|unlink|rmdir|rmtree|removeSync|rename|copyFile|subprocess|child_process|execSync|spawnSync|os\.system|\bsystem\s*\(|popen|shutil|socket|requests\.|urllib|http\.client|\bfetch\s*\(|Bun\.(?:write|spawn|remove)|Deno\.(?:write|remove|run)/;
-const INLINE_FLAGS = new Set(['-c', '-e', '--eval', '-p', '--print']);
 interface CmdEval { risk: Risk; reason: string; writes: string[] }
-const maxRisk = (a: Risk, b: Risk): Risk => (a === 'high' || b === 'high' ? 'high' : a === 'medium' || b === 'medium' ? 'medium' : 'low'); const pick = (a: CmdEval, b: CmdEval): CmdEval => (maxRisk(a.risk, b.risk) === a.risk ? a : b);
-function classifyAllowedWrite(rel: string, rawPath: string, ctx: GateContext, reason: string): CmdEval { if (ctx.forbiddenPaths?.some((p) => matchGlob(p, rel))) return { risk: 'high', reason: `命中禁用路径：${rawPath}`, writes: [rawPath] };
-  if (ctx.allowedPaths?.length && !ctx.allowedPaths.some((p) => matchGlob(p, rel))) return { risk: 'high', reason: `超出允许修改边界：${rawPath}`, writes: [rawPath] }; return { risk: 'medium', reason, writes: [rawPath] }; }
-function classifyWrite(worktree: string, rawPath: string, ctx: GateContext): CmdEval { if (!rawPath) return { risk: 'high', reason: '重定向目标缺失（无法判定）', writes: [rawPath] };
-  if (/^\/dev\/(null|stdout|stderr|tty)$/.test(rawPath)) return { risk: 'low', reason: '忽略设备重定向', writes: [] }; const t = realTarget(worktree, rawPath);
+const maxRisk = (a: Risk, b: Risk): Risk => (a === 'high' || b === 'high' ? 'high' : a === 'medium' || b === 'medium' ? 'medium' : 'low');
+const pick = (a: CmdEval, b: CmdEval): CmdEval => (maxRisk(a.risk, b.risk) === a.risk ? a : b);
+function classifyAllowedWrite(rel: string, rawPath: string, ctx: GateContext, reason: string): CmdEval {
+  if (ctx.forbiddenPaths?.some((p) => matchGlob(p, rel))) return { risk: 'high', reason: `命中禁用路径：${rawPath}`, writes: [rawPath] };
+  if (ctx.allowedPaths?.length && !ctx.allowedPaths.some((p) => matchGlob(p, rel))) return { risk: 'high', reason: `超出允许修改边界：${rawPath}`, writes: [rawPath] };
+  return { risk: 'medium', reason, writes: [rawPath] }; }
+function classifyWrite(worktree: string, rawPath: string, ctx: GateContext): CmdEval {
+  if (!rawPath) return { risk: 'high', reason: '写入目标缺失（无法判定）', writes: [rawPath] };
+  const t = realTarget(worktree, rawPath);
   if (!t.inside) { if (ctx.projectDir && (t.abs === path.resolve(ctx.projectDir, 'plan.md') || t.abs === path.resolve(ctx.projectDir, 'PROGRESS.md')))
-      return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] }; if (ctx.reportPath && t.abs === path.resolve(ctx.reportPath)) return { risk: 'medium', reason: '写入专属汇报文件', writes: [rawPath] };
+      return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] };
+    if (ctx.reportPath && t.abs === path.resolve(ctx.reportPath)) return { risk: 'medium', reason: '写入专属汇报文件', writes: [rawPath] };
     return { risk: 'high', reason: `跨出 worktree 写入：${rawPath}`, writes: [rawPath] }; }
-  if (t.rel === 'plan.md' || t.rel === 'PROGRESS.md') return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] }; return classifyAllowedWrite(t.rel, rawPath, ctx, '写入文件（可回滚）'); }
-function classifyDirWrite(ctx: GateContext, dir: string, reason: string): CmdEval { const t = realTarget(ctx.worktree, dir);
-  if (!t.inside || t.rel === '') return { risk: 'high', reason: `${reason}，但目录越界或位于 worktree 根：${dir}`, writes: [dir] };
-  if (ctx.forbiddenPaths?.some((p) => matchGlob(p, t.rel))) return { risk: 'high', reason: `命中禁用路径：${dir}`, writes: [dir] }; const probe = t.rel + '/x';
-  if (ctx.allowedPaths?.length && !ctx.allowedPaths.some((p) => matchGlob(p, probe))) return { risk: 'high', reason: `超出允许修改边界：${dir}`, writes: [dir] }; return { risk: 'medium', reason, writes: [dir] }; }
-function evalFileOp(name: string, args: string[], ctx: GateContext): CmdEval { const valueFlags = new Set(name === 'install' ? ['-m','--mode','-o','--owner','-g','--group','-S','--suffix','-Z','--context'] : ['-S','--suffix','-Z','--context']);
-  const pos: string[] = []; let targetDir: string | undefined, mkdirs = false, missingDir = false; for (let i = 0; i < args.length; i++) { const a = args[i];
+  if (t.rel === 'plan.md' || t.rel === 'PROGRESS.md') return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] };
+  return classifyAllowedWrite(t.rel, rawPath, ctx, '写入文件（可回滚）'); }
+function evalWrites(reason: string, list: string[], ctx: GateContext): CmdEval {
+  const targets = list.filter((a) => !a.startsWith('-'));
+  if (!targets.length) return { risk: 'high', reason: `${reason}：缺少目标路径（无法判定）`, writes: [] };
+  let ev: CmdEval = { risk: 'low', reason, writes: [] };
+  for (const t of targets) ev = pick(ev, classifyWrite(ctx.worktree, t, ctx));
+  if (ev.risk === 'high') return ev;
+  return { ...ev, risk: 'medium', reason, writes: targets }; }
+function evalFileOp(name: string, args: string[], ctx: GateContext): CmdEval {
+  const valueFlags = new Set(name === 'install' ? ['-m','--mode','-o','--owner','-g','--group','-S','--suffix','-Z','--context'] : ['-S','--suffix','-Z','--context']);
+  const pos: string[] = []; let targetDir: string | undefined, mkdirs = false, missingDir = false;
+  for (let i = 0; i < args.length; i++) { const a = args[i];
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { targetDir = args[++i]; if (!targetDir) missingDir = true; continue; }
     if (a.startsWith('--target-directory=')) { targetDir = a.slice('--target-directory='.length); if (!targetDir) missingDir = true; continue; }
@@ -99,16 +107,33 @@ function evalFileOp(name: string, args: string[], ctx: GateContext): CmdEval { c
     if (name === 'install' && (a === '-d' || a === '--directory')) { mkdirs = true; continue; }
     if (valueFlags.has(a)) { i++; continue; }
     if (a.startsWith('-')) continue; pos.push(a); }
-  if (missingDir) return { risk: 'high', reason: `${name} 目标目录参数缺失（无法判定）`, writes: [] }; if (pos.length === 0) return { risk: 'high', reason: `${name} 缺少路径参数（无法判定）`, writes: [] };
-  const sources: string[] = [], dests: string[] = [], base = (s: string) => path.posix.basename(s.replace(/\/+$/, '')) || s; if (mkdirs) dests.push(...pos);
+  if (missingDir) return { risk: 'high', reason: `${name} 目标目录参数缺失（无法判定）`, writes: [] };
+  if (pos.length === 0) return { risk: 'high', reason: `${name} 缺少路径参数（无法判定）`, writes: [] };
+  const sources: string[] = [], dests: string[] = [], base = (s: string) => path.posix.basename(s.replace(/\/+$/, '')) || s;
+  if (mkdirs) dests.push(...pos);
   else if (targetDir !== undefined) { for (const s of pos) { sources.push(s); dests.push(path.join(targetDir, base(s))); } }
-  else { if (pos.length < 2) return { risk: 'high', reason: `${name} 参数不足（无法判定）`, writes: [] }; const dest = pos[pos.length - 1]; sources.push(...pos.slice(0, -1));
-    let destIsDir = dest === '.' || dest === '..' || dest.endsWith('/'); if (!destIsDir) { try { destIsDir = fs.statSync(realTarget(ctx.worktree, dest).abs).isDirectory(); } catch { /* not existing */ } }
+  else { if (pos.length < 2) return { risk: 'high', reason: `${name} 参数不足（无法判定）`, writes: [] };
+    const dest = pos[pos.length - 1]; sources.push(...pos.slice(0, -1));
+    let destIsDir = dest === '.' || dest === '..' || dest.endsWith('/');
+    if (!destIsDir) { try { destIsDir = fs.statSync(realTarget(ctx.worktree, dest).abs).isDirectory(); } catch { /* not existing */ } }
     if (sources.length === 1 && !destIsDir) dests.push(dest); else for (const s of sources) dests.push(path.join(dest, base(s))); }
-  for (const s of sources) { if (!realTarget(ctx.worktree, s).inside) return { risk: 'high', reason: `${name} 源路径跨出 worktree：${s}`, writes: [s] }; }
-  let ev: CmdEval = { risk: 'low', reason: '', writes: [] }; for (const d of dests) ev = pick(ev, classifyWrite(ctx.worktree, d, ctx));
-  if (ev.risk === 'low') return { risk: 'medium', reason: name === 'mv' ? '移动/重命名（可回滚）' : '文件操作（可回滚）', writes: dests }; if (ev.risk === 'medium' && name === 'mv') return { ...ev, reason: '移动/重命名（可回滚）' };
+  for (const s of sources) if (!realTarget(ctx.worktree, s).inside) return { risk: 'high', reason: `${name} 源路径跨出 worktree：${s}`, writes: [s] };
+  let ev: CmdEval = { risk: 'low', reason: '', writes: [] };
+  for (const d of dests) ev = pick(ev, classifyWrite(ctx.worktree, d, ctx));
+  if (ev.risk === 'low') return { risk: 'medium', reason: name === 'mv' ? '移动/重命名（可回滚）' : '文件操作（可回滚）', writes: dests };
+  if (ev.risk === 'medium' && name === 'mv') return { ...ev, reason: '移动/重命名（可回滚）' };
   return ev; }
+function shellSyntaxRisk(command: string): string | null {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) { const c = command[i];
+    if (quote === "'") { if (c === "'") quote = null; continue; }
+    if (quote === '"') { if (c === '\\') { i++; continue; } if (c === '"') { quote = null; continue; } if (c === '$' || c === '`') return `双引号内的 ${c}（命令替换/变量展开）`; continue; }
+    if (c === "'") { quote = "'"; continue; }
+    if (c === '"') { quote = '"'; continue; }
+    if (c === '\\') return '反斜杠转义';
+    if ("$`(){}<>|;&\n*?[]".includes(c)) return `未加引号的 shell 元字符 ${JSON.stringify(c)}`;
+    if (c === '\r') return '回车字符'; }
+  return quote ? '未闭合引号' : null; }
 function evalTarList(args: string[]): CmdEval | null { let list = false, expectFile = false, fileSeen = false, paths = 0;
   for (const a of args) {
     if (expectFile) { if (!a || a.startsWith('-')) return null; expectFile = false; fileSeen = true; continue; }
@@ -119,17 +144,26 @@ function evalTarList(args: string[]): CmdEval | null { let list = false, expectF
   return list && !expectFile ? { risk: 'low', reason: 'tar 只读列表', writes: [] } : null; }
 function evalUnzipList(args: string[]): boolean { let read = false, paths = 0;
   for (const a of args) {
-    if (a.startsWith('-')) { if (!/^-[lvtZ]+$/.test(a)) return false; if (/[ltvZ]/.test(a)) read = true; }
+    if (a.startsWith('-')) { if (!/^-[lt]+$/.test(a)) return false; read = true; }
     else if (paths++ >= 1) return false; }
   return read && paths <= 1; }
-function evalOutputTargets(paths: string[], ctx: GateContext, reason: string): CmdEval {
-  if (!paths.length) return { risk: 'high', reason: `${reason}：缺少可识别输出目标（无法判定）`, writes: [] };
-  let ev: CmdEval = { risk: 'low', reason: '', writes: [] };
-  for (const p of paths) ev = pick(ev, classifyWrite(ctx.worktree, p, ctx));
-  if (ev.risk === 'high') return { ...ev, reason: `输出路径被拦截：${ev.reason}` };
-  return { ...ev, risk: ev.risk === 'medium' ? 'medium' : 'low', reason: ev.risk === 'medium' ? reason : `${reason}（无写入）`, writes: ev.writes }; }
+const TEST_CONFIGS: Record<string, RegExp> = {
+  bun: /^(bunfig\.toml|bun\.jsonc)$/, pytest: /^(pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/,
+  vitest: /^(vitest\.config\..*|vite\.config\..*|vitest\.workspace\..*)$/, jest: /^(jest\.config\..*|jest\.config\.json)$/,
+};
+function findAutoConfigs(worktree: string, re: RegExp): string[] { const found: string[] = [];
+  const walk = (dir: string, depth: number) => { if (depth > 8) return; let entries: fs.Dirent[]; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) { if (['.git', 'node_modules', '.handoff'].includes(e.name)) continue;
+      const p = path.join(dir, e.name);
+      if (!e.isDirectory() && re.test(e.name)) { found.push(path.relative(worktree, p)); continue; }
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(p, depth + 1); } };
+  walk(worktree, 0); return found; }
 function evalTestRunner(name: string, args: string[], ctx: GateContext): CmdEval {
   const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
+  const cfgRe = TEST_CONFIGS[name];
+  if (args.some((a) => cfgRe.test(path.basename(a)))) return high(`${name} 命令行指向自动加载配置文件（HIGH）`);
+  const configs = findAutoConfigs(ctx.worktree, cfgRe);
+  if (configs.length) return high(`${name} 检测到自动加载配置文件 ${configs.join(', ')}（HIGH，需审批）`);
   let list = name === 'bun' ? args.slice(1) : args;
   if (name === 'vitest' && list[0] === 'run') list = list.slice(1);
   else if (name === 'vitest' && list.length > 0 && !list[0].startsWith('-')) return high('vitest 仅允许 run + 白名单参数');
@@ -147,74 +181,11 @@ function evalTestRunner(name: string, args: string[], ctx: GateContext): CmdEval
       return high(`pytest 参数不在白名单：${a}`); }
     if (/^(--silent|--verbose|-v|--ci|--runInBand|--run|--watch=false|--passWithNoTests|--no-cache|--bail(=\d+)?)$/.test(a)) continue;
     return high(`${name} 参数不在白名单：${a}`); }
-  return { risk: 'low', reason: `${name} 测试（白名单参数）`, writes: [] }; }
-function evalDevTool(name: string, args: string[], ctx: GateContext): CmdEval {
-  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
-  if (name === 'tsc') {
-    if (args.length === 1 && ['--version', '-v', '--help', '-h'].includes(args[0])) return { risk: 'low', reason: 'tsc 版本/帮助', writes: [] };
-    if (args.length > 0 && args.every((a) => a === '--noEmit')) return { risk: 'low', reason: 'tsc --noEmit 只读类型检查', writes: [] };
-    return high('tsc 可能读取 tsconfig/项目配置并写产物或增量文件（默认 HIGH，仅单独 --noEmit 放行）'); }
-  if (name === 'prettier') {
-    let write = false;
-    for (const a of args) { if (!a.startsWith('-')) continue;
-      if (a === '--write' || a === '-w') { write = true; continue; }
-      if (a === '--check' || a === '-c' || a === '--list-different' || a === '-l') continue;
-      return high(`prettier 参数不在白名单：${a}`); }
-    if (!write) return { risk: 'low', reason: 'prettier 只读检查', writes: [] };
-    return evalOutputTargets(args.filter((a) => !a.startsWith('-')), ctx, 'prettier 写入路径已确认'); }
-  let fix = false;
-  for (const a of args) { if (!a.startsWith('-')) continue;
-    if (a === '--fix') { fix = true; continue; }
-    if (a === '--quiet') continue;
-    return high(`eslint 参数不在白名单：${a}`); }
-  if (!fix) return { risk: 'low', reason: 'eslint 只读检查', writes: [] };
-  return evalOutputTargets(args.filter((a) => !a.startsWith('-')), ctx, 'eslint 写入路径已确认'); }
-function evalBuildTool(name: string, args: string[], ctx: GateContext): CmdEval {
-  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
-  const first = args[0] ?? '';
-  if (name === 'go') {
-    if (!['test', 'build', 'vet', 'version', 'env', 'doc', 'list'].includes(first)) return high(`go ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`);
-    const allowed: Record<string, RegExp> = {
-      test: /^(-v|-short|-race|-cover|-run(=.*)?|-count(=.*)?|-timeout(=.*)?|-o(=.*)?)$/, build: /^(-v|-o(=.*)?)$/,
-      vet: /^-v$/, env: /^-json$/, version: /^$/, doc: /^$/, list: /^(-m|-json|-f(=.*)?)$/,
-    };
-    const out: string[] = [];
-    for (let i = 1; i < args.length; i++) { const a = args[i];
-      if (!a.startsWith('-')) continue;
-      if (!allowed[first].test(a)) return high(`go ${first} 参数不在白名单：${a}`);
-      if (a === '-o') { const v = args[++i]; if (!v || v.startsWith('-')) return high('go -o 输出参数缺失（无法判定）'); out.push(v); }
-      else if (a.startsWith('-o=')) out.push(a.slice(3));
-      else if (['-run', '-count', '-timeout', '-f'].includes(a)) { if (args[++i] === undefined) return high(`go ${first} ${a} 缺少参数`); } }
-    if (out.length) return evalOutputTargets(out, ctx, 'go 输出路径已确认');
-    if (first === 'test') return { risk: 'low', reason: '运行测试', writes: [] };
-    if (first === 'build') return evalOutputTargets(['.'], ctx, 'go build 默认输出路径已确认');
-    return { risk: 'low', reason: `go ${first} 只读/检查`, writes: [] }; }
-  if (first === 'test' || first === 'build' || first === 'check' || first === 'bench') {
-    const safe = /^(--release|-r|--quiet|-q|--verbose|-v|--offline|--frozen|--locked|--all-targets|--all-features|--no-default-features|--workspace|--all|--lib|--bins|--tests|--examples|--no-run|--keep-going|--future-incompat-report|--target(=.*)?|--target-dir(=.*)?|--package(=.*)?|-p(=.*)?|--bin(=.*)?|--test(=.*)?|--example(=.*)?|--features(=.*)?|--profile(=.*)?|--jobs(=.*)?|-j(=.*)?|--message-format(=.*)?|--color(=.*)?)$/;
-    const valueFlags = ['--package', '-p', '--bin', '--test', '--example', '--features', '--profile', '--jobs', '-j', '--message-format', '--color', '--target'];
-    let targetDir: string | undefined;
-    for (let i = 1; i < args.length; i++) { const a = args[i];
-      if (!a.startsWith('-')) continue;
-      if (a === '--config' || a.startsWith('--config=')) return high('cargo --config 可执行外部程序（HIGH）');
-      if (!safe.test(a)) return high(`cargo ${first} 参数不在白名单：${a}`);
-      if (a === '--target-dir') { const v = args[++i]; if (!v || v.startsWith('-')) return high('cargo --target-dir 参数缺失（无法判定）'); targetDir = v; }
-      else if (a.startsWith('--target-dir=')) targetDir = a.slice('--target-dir='.length);
-      else if (valueFlags.includes(a)) { if (args[++i] === undefined) return high(`cargo ${first} ${a} 缺少参数`); } }
-    return classifyDirWrite(ctx, targetDir ?? 'target', 'cargo 构建输出目录已确认'); }
-  if (['tree', 'metadata', 'version', '--version'].includes(first)) {
-    for (let i = 1; i < args.length; i++) { const a = args[i];
-      if (!a.startsWith('-')) continue;
-      if (first === 'tree' && a === '--no-deps') continue;
-      if (first === 'metadata' && (a === '--no-deps' || a.startsWith('--format-version='))) continue;
-      if (first === 'metadata' && a === '--format-version') { i++; continue; }
-      return high(`cargo ${first} 参数不在只读白名单：${a}`); }
-    return { risk: 'low', reason: `cargo ${first} 只读查询`, writes: [] }; }
-  return high(`cargo ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`); }
-function evalGit(args: string[], _ctx: GateContext): CmdEval {
+  return { risk: 'low', reason: `${name} 测试（白名单参数且无自动配置文件）`, writes: [] }; }
+function evalGit(args: string[]): CmdEval {
   const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] }), low = (reason: string): CmdEval => ({ risk: 'low', reason, writes: [] });
   let i = 0;
-  while (i < args.length && args[i].startsWith('-')) {
-    const a = args[i];
+  while (i < args.length && args[i].startsWith('-')) { const a = args[i];
     if (a === '--version' || a === '--help' || a === '-h') return low(`git ${a} 查询`);
     if (a === '--no-pager') { i++; continue; }
     return high(`git 全局选项 ${a} 不在安全白名单（-c/--config-env/--exec-path/--git-dir/--work-tree/-C 等一律 HIGH）`); }
@@ -222,105 +193,56 @@ function evalGit(args: string[], _ctx: GateContext): CmdEval {
   if (['commit', 'push', 'clean', 'rebase', 'filter-branch', 'update-ref'].includes(sub)) return high(`git ${sub} 属于高危操作`);
   if (sub === 'reset' && rest.some((a) => ['--hard', '--merge', '--keep'].includes(a))) return high('git reset --hard 属于高危操作');
   if (['rm', 'stash', 'gc', 'reflog', 'worktree'].includes(sub) && rest.some((a) => /remove|prune|clear|drop|expire|--force/.test(a))) return high(`git ${sub} 清理/删除属于高危操作`);
-  if (sub === 'config') {
-    const ro = rest.length > 0 && ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(rest[0]) && !rest.some((a) => /^(--global|--system|--local|--file|--blob|--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a));
+  if (sub === 'config') { const ro = rest.length > 0 && ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(rest[0]) && !rest.some((a) => /^(--global|--system|--local|--file|--blob|--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a));
     return ro ? low('git config 只读查询') : high('git config 写入/修改共享配置属于高危操作'); }
-  if (sub === 'branch') {
-    const ok = rest.every((a) => !a.startsWith('-') ? (rest.includes('--list') || rest.includes('-l')) : /^(--(list|all|remotes|verbose|show-current)|-[arv]+|-l)$/.test(a));
+  if (sub === 'branch') { const ok = rest.every((a) => !a.startsWith('-') ? (rest.includes('--list') || rest.includes('-l')) : /^(--(list|all|remotes|verbose|show-current)|-[arv]+|-l)$/.test(a));
     return ok ? low('git branch 只读列表') : high('git branch 非只读或未知参数（HIGH）'); }
-  if (sub === 'remote') {
-    const ok = rest.length === 0 || rest.every((a) => a === '-v' || a === '--verbose') || (rest[0] === 'show' && rest.slice(1).every((a) => !a.startsWith('-')));
+  if (sub === 'remote') { const ok = rest.length === 0 || rest.every((a) => a === '-v' || a === '--verbose') || (['show', 'get-url'].includes(rest[0]) && rest.slice(1).every((a) => !a.startsWith('-')));
     return ok ? low('git remote 只读查询') : high('git remote 写操作或未知参数（HIGH）'); }
   const allowed: Record<string, RegExp> = {
     status: /^(-[sbv]+|--(short|porcelain.*|branch|long|ignored|untracked-files=.*|no-renames|show-stash))$/,
-    diff: /^(-[a-zA-Z0-9]+|--(stat|numstat|name-only|name-status|cached|staged|summary|patch|word-diff|no-ext-diff|no-textconv|diff-filter=.*|ignore-case|no-color|color.*|unified=\d+|quiet|exit-code))$/,
-    log: /^(-[n0-9a-zA-Z]+|--(oneline|graph|decorate.*|stat|all|no-patch|max-count=\d+|format=.*|pretty=.*|abbrev-commit|first-parent|reverse|no-color|color.*|follow|author=.*|since=.*|until=.*|grep=.*))$/,
-    show: /^(-[a-zA-Z0-9]+|--(stat|oneline|format=.*|pretty=.*|name-only|name-status|no-patch|abbrev-commit|no-color|color.*))$/,
+    diff: /^(-[a-zA-Z0-9]+|--(stat(=\d+)?|numstat(=\d+)?|name-only|name-status|cached|staged|summary|patch|word-diff|no-ext-diff|no-textconv|diff-filter=.*|ignore-case|no-color|color.*|unified=\d+|quiet|exit-code))$/,
+    log: /^(-[n0-9a-zA-Z]+|--(oneline|graph|decorate.*|stat(=\d+)?|all|no-patch|max-count=\d+|format=.*|pretty=.*|abbrev-commit|first-parent|reverse|no-color|color.*|follow|author=.*|since=.*|until=.*|grep=.*))$/,
+    show: /^(-[a-zA-Z0-9]+|--(stat(=\d+)?|oneline|format=.*|pretty=.*|name-only|name-status|no-patch|abbrev-commit|no-color|color.*))$/,
     'rev-parse': /^(--(short.*|abbrev-ref|verify|show-toplevel|is-inside-work-tree|git-dir|git-common-dir|is-bare-repository|show-prefix|symbolic-full-name|all|quiet))$/,
     'ls-files': /^(-[a-zA-Z]+|--(cached|others|modified|deleted|stage|unmerged|exclude-standard|ignored))$/,
     describe: /^(--(tags|always|dirty|long|abbrev=\d+))$/, blame: /^(-[a-zA-Z0-9]+|--(porcelain|line-porcelain|incremental|show-stats))$/,
     shortlog: /^(-[a-zA-Z]+|--(all|numbered|summary|email|no-merges))$/, version: /^(--(version|build-options))?$/,
   };
-  const re = allowed[sub];
-  if (!re) return high(`git 子命令 ${sub || '(空)'} 不在只读白名单（HIGH）`);
-  if (rest.some((a) => a.startsWith('-') && !re.test(a)) || rest.some((a) => /^--(exec|ext-diff|textconv|output|open-files-in-pager|pager|paginator|upload-pack|receive-pack|config|exec-path)/.test(a)))
-    return high(`git ${sub} 参数不在只读白名单（无法判定）`);
+  const re = allowed[sub]; if (!re) return high(`git 子命令 ${sub || '(空)'} 不在只读白名单（HIGH）`);
+  if (rest.some((a) => a.startsWith('-') && !re.test(a)) || rest.some((a) => /^--(exec|ext-diff|textconv|output|open-files-in-pager|pager|paginator|upload-pack|receive-pack|config|exec-path)/.test(a))) return high(`git ${sub} 参数不在只读白名单（无法判定）`);
   return low(`git ${sub} 只读`); }
-function evalTokens(tokens: string[], ctx: GateContext, depth: number): CmdEval { if (depth > 6) return { risk: 'high', reason: '命令嵌套过深（无法判定）', writes: [] };
-  if (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) return { risk: 'high', reason: '环境变量赋值前缀禁止（可注入执行配置，默认 HIGH）', writes: [] };
-  const joined = tokens.join(' ');
-  let subEval: CmdEval = { risk: 'low', reason: '', writes: [] };
-  for (const m of joined.matchAll(/\$\(([^()]*)\)|`([^`]*)`|<\(([^)]*)\)/g)) { const e = evalCommand(m[1] ?? m[2] ?? m[3] ?? '', ctx, depth + 1);
-    if (maxRisk(e.risk, subEval.risk) !== subEval.risk) subEval = { ...e, reason: `命令替换中的危险操作：${e.reason}` }; }
-  if (tokens.length === 0) return subEval;
-  const name = path.basename(tokens[0].replace(/^.*\//, '')), args = tokens.slice(1);
-  if (['env', 'command', 'exec', 'xargs', 'nohup', 'timeout', 'nice', 'time', 'strace', 'ltrace', 'stdbuf', 'setsid', 'chroot', 'watch', 'parallel'].includes(name))
-    return { risk: 'high', reason: `包装/间接执行命令 ${name} 一律 HIGH`, writes: [] };
-  const argStr = args.join(' '), first = args[0] ?? '';
-  const evalWrites = (reason: string, list: string[]) => list.filter((a) => !a.startsWith('-')).reduce<CmdEval>((acc, a) => pick(acc, classifyWrite(ctx.worktree, a, ctx)), { risk: 'low', reason, writes: [] });
-  let ev: CmdEval;
-  if (name === 'git') ev = evalGit(args, ctx);
-  else if (CLOUD_CMDS.has(name)) { const ro = (['aws','gcloud','az','kubectl','terraform','docker','helm'].includes(name) && /^(get|list|describe|plan|version|info|ps|images|logs|show|state|output|validate|fmt)$/.test(first) && !PAID_HINTS.test(joined))
-      || (name === 'gh' && /^(pr|issue|repo|run)\s+(view|list|status|diff|checks)$/.test(argStr));
-    ev = ro ? { risk: 'low', reason: `${name} 只读查询`, writes: [] } : { risk: 'high', reason: `部署/云资源操作：${name} ${first}`.trim(), writes: [] };
-  } else if (['curl', 'wget', 'http'].includes(name)) ev = PAID_HINTS.test(joined) ? { risk: 'high', reason: '疑似付费 API 调用', writes: [] } : { risk: 'medium', reason: '短时外部网络调用', writes: [] };
-  else if (['rm', 'rmdir', 'unlink'].includes(name)) ev = { risk: 'high', reason: `${name} 删除文件属于高危操作`, writes: [] };
-  else if (['mv', 'cp', 'install', 'ln'].includes(name)) ev = evalFileOp(name, args, ctx);
-  else if (['touch', 'mkdir'].includes(name)) ev = evalWrites(`产生可回滚改动：${name}`, args);
-  else if (name === 'tar') ev = evalTarList(args) ?? { risk: 'high', reason: 'tar 默认按高危处理（仅纯只读列表 -t/--list 例外）', writes: [] };
-  else if (name === 'unzip') ev = evalUnzipList(args) ? { risk: 'low', reason: 'unzip 只读列表/测试', writes: [] } : { risk: 'high', reason: 'unzip 默认按高危处理（仅纯只读列表 -l/-v/-t/-Z 例外）', writes: [] };
-  else if (name === 'zip') ev = { risk: 'high', reason: 'zip 一律按高危处理（可写归档或移动/删除源文件）', writes: [] };
-  else if (name === 'make') ev = { risk: 'high', reason: 'make 可执行任意 Makefile recipe（等价脚本执行，无法判定）', writes: [] };
-  else if (name === 'tee') ev = evalWrites('', args);
-  else if (name === 'sed' && args.some((a) => /^-i/.test(a) || a === '--in-place')) ev = classifyWrite(ctx.worktree, args.filter((a) => !a.startsWith('-')).at(-1) ?? '', ctx);
-  else if (name === 'find' && args.some((a) => ['-delete', '-exec', '-execdir'].includes(a))) ev = { risk: 'high', reason: 'find -delete/-exec 属于高危操作', writes: [] };
-  else if (name === 'awk' && /system\s*\(|\bprint[^;]*>/.test(joined)) ev = { risk: 'high', reason: 'awk 内写文件/执行命令（无法判定）', writes: [] };
-  else if (['bash', 'sh', 'zsh', 'dash', 'fish'].includes(name)) { const ci = args.indexOf('-c'), pos = args.find((a) => !a.startsWith('-'));
-    ev = ci >= 0 ? evalCommand(args[ci + 1] ?? '', ctx, depth + 1) : pos ? { risk: 'high', reason: `执行脚本文件（无法判定内容）：${name} ${pos}`, writes: [] } : { risk: 'medium', reason: '交互 shell', writes: [] };
-  } else if (name === 'bun') { const hi = args.findIndex((a) => INLINE_FLAGS.has(a)), code = hi >= 0 ? args[hi + 1] ?? '' : '';
-    if (hi < 0 && first === 'test') ev = evalTestRunner('bun', args, ctx);
-    else if (hi < 0 && /^(--version|-v|--help|-h)$/.test(first)) ev = { risk: 'low', reason: 'bun 版本/帮助查询', writes: [] };
-    else if (hi >= 0) { if (SCRIPT_WRITE_HINTS.test(code)) ev = { risk: 'high', reason: `脚本绕道写文件/执行命令：bun ${args[hi]}`, writes: [] };
-      else if (/^\s*(console\.log|print)\s*\([^;]*\)\s*;?\s*$/s.test(code)) ev = { risk: 'low', reason: '脚本只读输出', writes: [] };
-      else ev = { risk: 'high', reason: `无法判定脚本行为：bun ${args[hi]}`, writes: [] }; }
-    else ev = { risk: 'high', reason: `bun ${first || '(空)'} 会执行脚本或修改环境（默认 HIGH）`, writes: [] };
-  } else if (['python', 'python3', 'node', 'nodejs', 'deno', 'ruby', 'perl', 'php'].includes(name)) { const pos = args.find((a) => !a.startsWith('-')), hi = args.findIndex((a) => INLINE_FLAGS.has(a)), code = hi >= 0 ? args[hi + 1] ?? '' : '';
-    if (hi >= 0) { if (SCRIPT_WRITE_HINTS.test(code)) ev = { risk: 'high', reason: `脚本绕道写文件/执行命令：${name} ${args[hi]}`, writes: [] };
-      else if (/^\s*(console\.log|print)\s*\([^;]*\)\s*;?\s*$/s.test(code)) ev = { risk: 'low', reason: '脚本只读输出', writes: [] };
-      else ev = { risk: 'high', reason: `无法判定脚本行为：${name} ${args[hi]}`, writes: [] };
-    } else ev = pos ? { risk: 'high', reason: `执行脚本文件（无法判定内容）：${name} ${pos}`, writes: [] } : { risk: 'medium', reason: `${name} 解释器`, writes: [] };
-  } else if (['npm', 'yarn', 'pnpm'].includes(name)) { const ro = ['ls', 'list', 'view', 'info', 'show', 'outdated', '--version', '-v', '--help', '-h'].includes(first);
-    ev = ro ? { risk: 'low', reason: `${name} ${first} 只读查询`, writes: [] } : { risk: 'high', reason: `${name} ${first || '(空)'} 会执行脚本或修改环境（默认 HIGH）`, writes: [] };
-  } else if (['pip', 'pip3'].includes(name)) { const ro = ['list', 'show', 'freeze', 'check', '--version', '-V', '--help', '-h'].includes(first);
-    ev = ro ? { risk: 'low', reason: `${name} ${first} 只读查询`, writes: [] } : { risk: 'high', reason: `${name} ${first || '(空)'} 会安装/下载/修改环境（默认 HIGH）`, writes: [] };
-  } else if (['pytest', 'vitest', 'jest'].includes(name)) ev = evalTestRunner(name, args, ctx);
-  else if (['tsc', 'prettier', 'eslint'].includes(name)) ev = evalDevTool(name, args, ctx);
-  else if (name === 'go' || name === 'cargo') ev = evalBuildTool(name, args, ctx);
-  else if (LOW_CMDS.has(name)) ev = { risk: 'low', reason: `只读/查询命令 ${name}`, writes: [] };
-  else if (['cd', 'pushd', 'popd', 'export', 'set', 'unset', 'declare', 'typeset', 'alias', 'readonly', 'source', '.'].includes(name)) ev = { risk: 'high', reason: `改变执行环境/上下文的 shell 内置命令 ${name} 一律 HIGH`, writes: [] };
-  else if (HIGH_CMDS.has(name)) ev = { risk: 'high', reason: `高危命令：${name}`, writes: [] };
-  else ev = { risk: 'high', reason: `无法判定的命令：${name}（按高危处理）`, writes: [] };
-  if (subEval.risk === 'high' && ev.risk !== 'high') return subEval;
-  return pick(ev, subEval); }
-export function evalCommand(command: string, ctx: GateContext, depth = 0): CmdEval { const lex = lexCommand(command);
-  if (lex.error) return { risk: 'high', reason: `命令解析失败：${lex.error}（无法判定按高危）`, writes: [] };
+function evalTokens(tokens: string[], ctx: GateContext): CmdEval {
+  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] }), low = (reason: string): CmdEval => ({ risk: 'low', reason, writes: [] });
+  if (tokens.length === 0) return low('空命令');
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) return high('环境变量赋值前缀禁止（默认 HIGH）');
+  const name = path.basename(tokens[0].replace(/^.*\//, '')), args = tokens.slice(1), first = args[0] ?? '';
+  if (name === 'git') return evalGit(args);
+  if (name === 'tar') return evalTarList(args) ?? high('tar 默认 HIGH（仅纯只读列表 -t/--list 允许）');
+  if (name === 'unzip') return evalUnzipList(args) ? low('unzip 只读列表') : high('unzip 默认 HIGH（仅纯 -t/-l 只读列表允许）');
+  if (name === 'bun') {
+    if (first === 'test') return evalTestRunner('bun', args, ctx);
+    if (args.length === 1 && /^(--version|-v|--help|-h)$/.test(first)) return low('bun 版本/帮助查询');
+    return high('bun 默认 HIGH（仅 bun test 经白名单与配置检查放行）'); }
+  if (['pytest', 'vitest', 'jest'].includes(name)) return evalTestRunner(name, args, ctx);
+  if (['npm', 'yarn', 'pnpm'].includes(name)) { const ro = ['ls', 'list', 'view', 'info', 'show', 'outdated', '--version', '-v', '--help', '-h'].includes(first);
+    return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
+  if (['pip', 'pip3'].includes(name)) { const ro = ['list', 'show', 'freeze', 'check', '--version', '-V', '--help', '-h'].includes(first);
+    return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
+  if (['cp', 'mv', 'install', 'ln'].includes(name)) return evalFileOp(name, args, ctx);
+  if (['touch', 'mkdir', 'tee'].includes(name)) return evalWrites(`产生可回滚改动：${name}`, args, ctx);
+  if (['curl', 'wget', 'http'].includes(name)) return PAID_HINTS.test(args.join(' ')) ? high('疑似付费 API 调用') : { risk: 'medium', reason: '短时外部网络调用', writes: [] };
+  if (CLOUD_CMDS.has(name)) return high(`部署/云资源操作：${name}`);
+  if (LOW_SAFE.has(name)) return low(`只读命令 ${name}`);
+  return high(`默认 HIGH：${name} 可执行代码/写文件或不在只读白名单`); }
+export function evalCommand(command: string, ctx: GateContext, _depth = 0): CmdEval {
+  const syntax = shellSyntaxRisk(command);
+  if (syntax) return { risk: 'high', reason: `shell 语法预检拒绝：${syntax}`, writes: [] };
+  const lex = lexCommand(command);
+  if (lex.error) return { risk: 'high', reason: `命令解析失败：${lex.error}`, writes: [] };
   if (lex.segments.length === 0) return { risk: 'low', reason: '空命令', writes: [] };
-  let overall: CmdEval = { risk: 'low', reason: '只读/安全命令', writes: [] }, pipeHasNetwork = false;
-  for (const seg of lex.segments) { for (const r of seg.redirects) {
-      if (r.op === '<' || r.op === '<(') { if (r.op === '<(') { const inner = evalCommand(r.target || '', ctx, depth + 1); if (inner.risk === 'high') return inner; }
-        continue; }
-      const w = classifyWrite(ctx.worktree, r.target, ctx);
-      if (w.risk === 'high') return { ...w, reason: `重定向写入被拦截：${w.reason}` };
-      if (w.risk !== 'low') overall = pick(overall, w); }
-    const e = evalTokens(seg.tokens, ctx, depth), first = seg.tokens.find((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) ?? '';
-    if (seg.pipeIn && /(^|\/)(bash|sh|zsh|dash|fish|python3?|node|bun|perl|ruby)$/.test(first)) return { risk: 'high', reason: `管道危险命令：${first} 接收管道输入`, writes: [] };
-    if (first === 'curl' || first === 'wget') pipeHasNetwork = true;
-    if (pipeHasNetwork && /(^|\/)(bash|sh|zsh|python3?|node)$/.test(first)) return { risk: 'high', reason: '管道危险命令：网络内容直接送入解释器', writes: [] };
-    if (e.risk === 'high') return e;
-    if (e.risk === 'medium' && overall.risk === 'low') overall = e;
-    overall.writes.push(...e.writes);
-    if (overall.risk === 'low') overall.reason = e.reason; }
-  return overall; }
+  if (lex.segments.length > 1 || lex.segments[0].redirects.length > 0) return { risk: 'high', reason: 'shell 复合命令/重定向一律 HIGH', writes: [] };
+  return evalTokens(lex.segments[0].tokens, ctx); }
 export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision { const args = call.args ?? {}, tool = (call.tool || '').toLowerCase();
   const dec = (risk: Risk, reason: string, normalized: string, writes: string[] = []): GateDecision => ({ risk, reason, normalized, writes, segments: [] });
   if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const command = String(args.command ?? args.cmd ?? ''), e = evalCommand(command, ctx);

@@ -92,7 +92,7 @@ templates/
 tests/                    # bun:test 自动化测试（不计入 src 代码红线）
 ```
 
-- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 1,500（当前约 1,497 行）。
+- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 1,500（当前约 1,419 行）。
 - **单一真相源**：状态全部存于 Git 可追踪的 Markdown，无外部数据库。
 - **单写者**：Worker 只能写 `.handoff/runs/{task-id}.md`；`plan.md` / `PROGRESS.md` 仅 Coordinator 通过 `writer.ts` 原子写入。
 - **六步状态机**：定位（Locate）→ 对账（Reconcile）→ 计划（Plan）→ 并发实施（Execute）→ 证据验收（Verify）→ 交接归档（Handoff & Archive）。定位与对账由确定性代码完成，冷启动上下文包严格 ≤ 2,500 Tokens（读取侧 `readFirstNLines(100)` 硬截断）。
@@ -101,18 +101,14 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 
 ### 四颗“疫苗”（代码级硬实现）
 
-1. **Bash 命令级拦截**：`gate.ts` 对终端命令做词法解析，覆盖引号、管道、重定向写文件、命令替换、`bash -c`、`python -c` / `node -e` / `bun -e` 脚本绕道、`find -delete/-exec`、`awk system()` 等；无法判定按高危处理。`cp`/`mv`/`install`/`ln` 完整解析 `-t`/`--target-directory`、源与目标路径并纳入 `classifyWrite`（`mv`/`cp` 源跨出 worktree → HIGH；目录目标如 `.`/`src/`/已存在目录按 `basename` 展开并逐个校验，防止覆盖 worktree 根 `plan.md`/`PROGRESS.md`）。
-   - **保守默认拒绝（default-HIGH）策略**：不再对 `tar`/`zip`/`make`/包管理器的选项做逐个白名单解析；无法判定风险的命令一律 HIGH（PRD §2.3）。
-     - **环境变量与包装器**：任何 `KEY=VALUE` 环境变量赋值前缀（如 `TAR_OPTIONS=... tar -tf`、`PYTHONPATH=... python3 -c ...`、`NODE_OPTIONS=... npm --version`、`GIT_CONFIG_COUNT=... git status`）一律 HIGH；`env`/`command`/`exec`/`xargs`/`nohup`/`timeout`/`nice`/`time`/`strace`/`ltrace`/`stdbuf`/`setsid`/`chroot`/`watch`/`parallel` 等包装/间接执行命令一律 HIGH；`cd`/`pushd`/`popd`/`export`/`set`/`unset`/`declare`/`typeset`/`alias`/`readonly`/`source`/`.` 等改变执行环境或上下文的 shell 内置命令一律 HIGH。
-     - **`git`**：带 `-c`/`--config-env`/`--exec-path`/`--git-dir`/`--work-tree`/`-C` 等全局选项（或未知全局选项）一律 HIGH；`git config` 仅 `--get/--get-all/--get-regexp/--list/-l` 只读形式 LOW，任何写入（含 `--global/--system/--local/--file/--add/--unset/--replace-all/-e` 等）HIGH；只读子命令严格白名单（`status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`/`describe`/`blame`/`shortlog`/`version`、`branch` 仅列表、`remote` 仅 `-v/show`），参数须匹配白名单（拒绝 `--output`/`--ext-diff`/`--textconv`/`--exec` 等及未知参数）；其余 `git` 子命令（`add`/`checkout`/`fetch`/`pull`/`merge`/`stash`/`tag`/`clone` 等）一律 HIGH。
-     - `tar`：**一律 HIGH**（`--remove-files`、GNU 长选项缩写如 `--to-comm=`/`--use-compress-prog=`、旧式无横线选项簇如 `cCf`、多 `-C`、任意解压/创建组合全部覆盖）；仅严格识别为纯只读列表（`-t`/`--list` 与 `-v/-z/-f/-J/-j` 组合、至多一个归档路径，无任何解压/创建/删除/执行/目录选项）时为 LOW（如 `tar -tf a.tar`、`tar --list -f a.tar`、`tar -t`）。`tar -C ... -cf`、`tar -czf archive.tgz src` 等现在都需要审批（HIGH）；不可信归档仍需外部沙箱。
-     - `unzip`：仅 `-l`/`-v`/`-t`/`-Z` 等纯只读列表（至多一个归档路径）为 LOW；其余（含 `-d`、`-o`、`-p` 等）一律 HIGH。
-     - `zip`、`make`：**一律 HIGH**（可写归档/删除源文件，或执行任意 Makefile recipe）。
-     - 包管理器：`npm`/`yarn`/`pnpm` 仅 `ls`/`list`/`view`/`info`/`show`/`outdated`/`--version`/`--help` 等只读子命令为 LOW；`install`/`ci`/`add`/`i`/`exec`/`dlx`/`publish`/`run`/`test`（脚本）等一律 HIGH（不依赖 `--prefix`/`--location` 等参数解析）。`pip`/`pip3` 仅 `list`/`show`/`freeze`/`check`/`--version` 等只读子命令为 LOW；`install`/`download`/`uninstall`/`wheel` 等一律 HIGH。`bun` 仅 `test`/`--version`/`--help` 与只读内联脚本（`console.log`/`print`）为 LOW；`bun install`/`add`/`run`/`publish`/`x` 等一律 HIGH。
-     - 开发/构建工具（严格白名单，默认 HIGH）：`tsc` 仅单独 `--noEmit` 或 `--version/--help` 为 LOW；`tsc -p/--project`、`tsconfig` 自动发现、`--build/-b`、`--incremental`、`--outDir/--outFile/--declarationDir/--tsBuildInfoFile` 及任何未知参数均 HIGH（不信任 tsconfig，避免配置/增量写越界）。`prettier` 仅 `--check/-c/--list-different/-l` 只读与 `--write/-w`（目标路径须在 `allowedPaths` 内，MEDIUM）放行，`--config/--plugin/--cache/--parser` 等任何其他参数 HIGH。`eslint` 仅无标志只读或 `--fix`/`--quiet` 放行，`--fix` 目标须在 `allowedPaths` 内（MEDIUM）；`--config/-c/--rulesdir/--plugin/--output-file/--cache` 等任何其他参数 HIGH。`go` 仅 `test`/`vet`/`version`/`env`/`doc`/`list` 的严格安全参数白名单与 `build -o`（输出目标须在 `allowedPaths` 内，MEDIUM）放行；`go test -exec/-toolexec/-overlay`、`go vet -vettool`、`go env -w/-u` 等一律 HIGH。`cargo` 仅 `test/build/check/bench` 且 `--target-dir` 在 `allowedPaths` 内（默认 `target` 也需在边界内，MEDIUM）以及 `tree/metadata/version` 只读放行；`--config/--manifest-path` 等未知参数 HIGH。
-     - 测试运行器（可执行测试代码，属已接受 LOW 风险，建议外部沙箱）：`bun test` 仅允许 `--bail`/`--timeout <n>`/`--coverage` 与 `allowedPaths` 内测试路径，`--preload`/`--config`/`--cwd`/未知参数/越界路径 HIGH；`pytest` 仅 `-q/-v/-x/-s/-k/--maxfail/--tb` 与 `allowedPaths` 内路径，`-p/--override-ini/--addopts` 等 HIGH；`vitest` 仅 `run`/安全标志/允许路径（`--config/--setupFiles` HIGH）；`jest` 仅安全标志/允许路径（`--config/--setupFiles` HIGH）。
-   - `realTarget` 使用 `lstat` 解析符号链接（包括悬空符号链接）并递归解析链接目标，指向 worktree 之外的目标（含悬空链接）按 HIGH 拒绝，避免写穿符号链接逃逸。
-   - 文件编辑工具同样按 `allowedPaths` / `forbiddenPaths` 与 worktree 边界拦截。
+1. **Bash 命令级拦截（shell 语法预检 + 极窄只读白名单 + 默认 HIGH）**：
+   - **Shell 语法预检（最优先）**：在任何 token 分类前扫描原始命令串。凡未处于简单单引号字面量内的 shell 元字符/结构一律直接 HIGH：`$`、反引号、`(`、`)`、`{`、`}`、`<`、`>`、`|`、`;`、`&`、换行、`*`/`?`/`[`/`]` 通配符、反斜杠转义，以及 `$(...)`、`<(…)`、`>(…)`、重定向、管道、复合命令、嵌套子 shell；双引号内的 `$`/反引号同样 HIGH；仅单引号字面量按字面处理。任何 `NAME=VALUE` 环境变量赋值前缀、包装/间接执行命令（`env`/`command`/`exec`/`xargs`/`nohup`/`timeout`/`nice`/`time`/`strace`/`ltrace`/`stdbuf`/`setsid`/`chroot`/`watch`/`parallel` 等）、改变执行环境的 shell 内置命令（`cd`/`pushd`/`popd`/`export`/`set`/`unset`/`declare`/`typeset`/`alias`/`readonly`/`source`/`.` 等）一律 HIGH。
+   - **LOW 只读白名单极度收窄**：仅 `ls`、`pwd`、`cat`、`head`、`tail`、`wc`、`grep`/`egrep`/`fgrep`、`echo`、`printf`、`true`、`false`、`uname`、`whoami`、`id`、`stat`、`du`、`cut`、`uniq`、`jq`、`base64`、`diff`、`cmp`、`realpath`、`dirname`、`basename`、`printenv`、`sleep`、`test`、`which`、`type`、`seq`（预检已禁止 shell 展开/重定向，参数仅普通路径/flag），以及严格只读的 `git` 白名单、`tar -t/--list` 纯列表、`unzip -l/-t` 纯列表、包管理器只读子命令和满足下方条件的测试运行器。
+   - **其余一律默认 HIGH**：`python*`（含 `-c` 与脚本）、`node`/`node -e`/`node --eval`、`bun -e`/`bun -c`/`bun run`、`bash`/`sh`/`dash`/`zsh` 及脚本执行、`sed`、`awk`、`sort`、`find`、`tree`、`less`、`make`、`zip`、`tar`/`unzip` 非纯只读列表、`tsc`（**全部形式含 `--noEmit`**，因会自动读取 tsconfig）、`go`、`cargo`、`prettier`、`eslint`、包管理器 `install`/`exec`/`run` 等全部 HIGH；不再存在 `python3 -c "print(...)"`/`node -e "console.log(...)"` 等内联脚本低危白名单。
+   - **`git` 只读白名单**：`-c`/`--config-env`/`--exec-path`/`--git-dir`/`--work-tree`/`-C` 等全局选项（或未知全局选项）一律 HIGH；`git config` 仅 `--get/--get-all/--get-regexp/--list/-l` 只读 LOW，任何写入 HIGH；只读子命令（`status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`/`describe`/`blame`/`shortlog`/`version`、`branch` 仅列表、`remote` 仅 `-v`/`--verbose`/`show`/`get-url`）参数须匹配白名单（含 `--stat=NN`、`--graph` 等合法只读参数，拒绝 `--output`/`--ext-diff`/`--textconv`/`--exec` 等及未知参数）；其余 `git` 子命令（`add`/`checkout`/`fetch`/`pull`/`merge`/`stash`/`tag`/`clone` 等）一律 HIGH。
+   - **包管理器**：`npm`/`yarn`/`pnpm` 仅 `ls`/`list`/`view`/`info`/`show`/`outdated`/`--version`/`--help` 只读子命令 LOW，其余（`install`/`ci`/`add`/`i`/`exec`/`dlx`/`publish`/`run`/`test` 脚本等）HIGH；`pip`/`pip3` 仅 `list`/`show`/`freeze`/`check`/`--version` 只读 LOW，`install`/`download`/`uninstall`/`wheel` 等 HIGH；`bun` 仅 `bun test`（满足下方测试运行器规则）与 `--version`/`--help` LOW，其余 HIGH。
+   - **测试运行器配置自动发现防护**：`bun test`/`pytest`/`vitest`/`jest` 只有在同时满足以下条件时才为 LOW：(i) 参数安全白名单（`bun test` 仅 `--bail`/`--timeout <n>`/`--coverage` 与 `allowedPaths` 内测试路径；`pytest` 仅 `-q/-v/-x/-s/-k/--maxfail/--tb` 与允许路径；`vitest run`/`jest` 仅安全标志与允许路径）；(ii) worktree 内（递归扫描，忽略 `.git`/`node_modules`/`.handoff`）不存在会被自动加载的配置文件：`bunfig.toml`/`bun.jsonc`、`pyproject.toml`/`pytest.ini`/`tox.ini`/`setup.cfg`/`conftest.py`、`vitest.config.*`/`vite.config.*`/`vitest.workspace.*`、`jest.config.*`/`jest.config.json`，且命令行参数不指向这些配置文件；命中任一配置即 HIGH（需审批）。测试运行本身仍会执行仓库测试代码，属已接受的低危残余风险，建议在外部沙箱或隔离环境运行不可信仓库。
+   - `cp`/`mv`/`install`/`ln` 保持 `-t`/`--target-directory`、源/目标路径边界校验与目录目标 `basename` 展开；允许边界内的 `touch`/`mkdir`/`tee`/`cp` 等可回滚写入为 MEDIUM（审计）；`curl`/`wget` 非付费外联为 MEDIUM（付费 API 关键字 HIGH）；`realTarget` 使用 `lstat` 解析包括悬空符号链接在内的链接目标并拒绝越界；文件编辑工具按 `allowedPaths`/`forbiddenPaths`/单写者拦截。
 2. **熔断器**：同一任务/工具 60 秒内连续失败 3 次立即熔断并转阻塞，不再调用执行器，杜绝重试风暴。
 3. **Worktree 本地配置同步**：创建 `.handoff/worktrees/T-XX`（分支 `taiyi/T-XX`）时按 `.worktreeinclude` 软链或拷贝 `.env` / 本地配置 / `node_modules`，随后执行 `setup.local.sh` 与 `init.sh` 基线验证；基线失败不派发任务。
 4. **单任务预算**：任务信封强制携带 `maxToolCalls`（默认且硬上限 15）与 `timeoutSeconds`；触顶立即中止并记录，不允许无界重试。审批等待期间预算计时暂停、不空转。
@@ -196,11 +192,11 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 bun test
 ```
 
-覆盖范围（141 个测试，7 个文件，全部自包含临时 Git 仓库，不触网；含真实子进程流式 RPC、子进程超时终止/拒绝清理与并发抢锁竞态测试）：
+覆盖范围（142 个测试，7 个文件，全部自包含临时 Git 仓库，不触网；含真实子进程流式 RPC、子进程超时终止/拒绝清理与并发抢锁竞态测试）：
 
 - `tests/doc.test.ts`：模板解析、任务 ID 唯一/悬空引用、FIFO 证据截断、红线/黄线水位、槽位上限（活跃项 ≤ 15）、证据勾选门禁、完整信封字段（budget/timeout/rollback/shared/stop/自定义键）round-trip、认识论标签与 Provenance、原子写回、归档压缩与校验、`applyProgressPatchAuto` 红线自动归档与被移除任务引用过滤、首次接手回读。
 - `tests/worktree.test.ts`：Git 状态、worktree 创建/清理、`.worktreeinclude` 同步与 setup/init 基线、PID 锁存活/陈旧检测、`O_EXCL` 原子锁与双进程抢锁竞态、漂移降级。
-- `tests/gate.test.ts`：Bash 词法级拦截（重定向/管道/脚本绕道/越界、`cp/mv/install/ln -t/--target-directory` 与源越界、目录目标展开、`tar`/`zip`/`make` 默认 HIGH 与 `tar`/`unzip` 只读白名单、`npm/yarn/pnpm/bun/pip` 只读白名单与安装/运行 HIGH、`tsc`/`prettier`/`eslint`/`go`/`cargo` 严格白名单与输出/配置注入拦截、测试运行器参数白名单、环境变量前缀与包装器/内置命令 HIGH、`git -c`/`git config` 注入拦截、悬空符号链接解析）、工具边界、分级审批与批量审批、单任务预算（含审批等待暂停）、熔断器。
+- `tests/gate.test.ts`：Bash 词法级拦截（shell 语法预检阻断 `$`/反引号/括号/进程替换/嵌套子 shell/重定向/管道/复合命令/通配符、极窄只读白名单、解释器/`sed`/`awk`/`find`/`sort`/构建工具全部默认 HIGH、`tar -t`/`unzip -l` 纯列表、`git` 只读参数白名单与 `git -c`/`git config` 注入拦截、测试运行器参数白名单与 `bunfig.toml`/`pyproject.toml` 等配置自动发现 HIGH、环境变量前缀与包装器/内置命令 HIGH、`tsc --noEmit` 存在 tsconfig 时 HIGH）、工具边界、分级审批与批量审批、单任务预算（含审批等待暂停）、熔断器。
 - `tests/adapter.test.ts`：MockAdapter、PiAdapter 流式事件与双向 `tool_result` 写回、长驻进程交互时序测试、真实 `Bun.spawn` 子进程流式 RPC、`defaultSpawn`/适配器超时终止、结果事件后结束、工具拒绝与超时 kill 清理、迟到超时无未处理 rejection、Claude/Codex 适配器假命令、角色模型路由与费用估算。
 - `tests/orchestrator.test.ts`：冷启动上下文字数预算、对账/冲突、漂移持久化、静态分区与有界并发、六步 Mock 端到端、审批/预算/熔断集成、只读核验与冲突并列记录、锁与基线阻断、水位自动归档、确定性终止谓词；验收命令经闸门（高危 `n`/无通道不执行且不判 verified、`y` 执行、中危审计）；配置预算默认值生效与 clamp；依赖失败跳过后继；证据文件存在/版本校验；`runFlow` 任务级超时/`AbortSignal` 中止；中危审计历史合并。
 - `tests/ui.test.ts`：状态收集、纯渲染布局（顶部/左侧/右侧双视图/底部两行）、审批提示、锁展示、Token/费用、水位自动归档、TUI 漂移检测/持久化/展示、非 TTY 快照。
@@ -214,10 +210,11 @@ bun test
 - 无头 CLI 的非交互模式默认拒绝高危操作（`--approval deny`）；交互终端下实时询问 `y/n`。
 - Pi CLI 未预装时 `PiAdapter` 会返回清晰错误；测试与演示使用 `--mock`。
 - 真实 `pi --mode rpc` / `claude -p` / `codex exec` 端到端未在预装环境验证；流式/双向协议按本仓库约定实现并有假进程与真实子进程单测，真实 CLI 参数/协议细节可能需要按实际版本微调；真实 CLI 挂起时由 `timeoutMs`/任务超时终止并 kill。
-- `tar` 仅纯只读列表（`-t`/`--list`）为 LOW，其余全部 HIGH（`tar -C ... -cf`、`tar -czf archive.tgz src` 等均需审批）；`make`/`zip` 一律 HIGH；`unzip` 仅只读列表 LOW。tar 解压/创建均不再做任何选项/成员路径解析，不可信归档请使用外部沙箱。
-- 测试运行器（`bun test`/`pytest`/`vitest`/`jest` 的放行形式）会执行仓库测试代码本身，属已接受的低危风险；已对参数与测试路径做白名单/边界约束，但建议在外部沙箱或隔离环境中运行不可信仓库。
+- `tar` 仅纯只读列表（`-t`/`--list`）为 LOW，其余全部 HIGH；`unzip` 仅 `-l`/`-t` 纯列表 LOW；`make`/`zip` 一律 HIGH。tar 解压/创建均不再做任何选项/成员路径解析，不可信归档请使用外部沙箱。
+- `tsc`、`go`、`cargo`、`prettier`、`eslint` 全部形式默认 HIGH（含 `tsc --noEmit`：会自动读取 `tsconfig.json`/`jsconfig.json`，即使未传 `-p` 也可能因配置文件写出 worktree 外文件；因此不再有 LOW 形式，需人工审批）。`python*`/`node`/`bun`（除 `bun test` 与版本/帮助）/`bash` 等解释器及内联脚本全部 HIGH。
+- 测试运行器（`bun test`/`pytest`/`vitest`/`jest` 的放行形式）会执行仓库测试代码本身，属已接受的低危风险；已在评估时递归检查 worktree 内自动加载配置文件（`bunfig.toml`、`bun.jsonc`、`pyproject.toml`、`pytest.ini`、`tox.ini`、`setup.cfg`、`conftest.py`、`vitest.config.*`、`vite.config.*`、`vitest.workspace.*`、`jest.config.*`）及命令行指向配置文件的情况，命中即 HIGH；仍建议在外部沙箱运行不可信仓库。
 - 只读白名单命令（如 `npm ls/view`、`pip list/show`、`git log`）可能读取外部路径或发起网络请求（未发现写入/执行副作用）；尚未做网络隔离/审计记录。
-- `eslint --cache` 因默认在 worktree 根写 `.eslintcache`（可能不在 `allowedPaths` 内）当前判 HIGH；如需缓存可将缓存路径置于允许目录或使用无缓存检查。
+- 只读白名单按保守策略收窄，部分合法但少见的参数组合会被判 HIGH（如 `git remote get-url --push`、`pytest` 的其他只读选项等）；新增/未知选项一律 HIGH，可按需扩展白名单前先评估风险。
 - 任务级超时（`runFlow`）覆盖 `adapter.run`；随后的 `runVerificationCommand` 使用 `min(timeoutSeconds, 120s)` 独立计时，因此单任务墙钟总耗时可能略超过声明的 `timeoutSeconds`（最多额外一个验证命令时长）；审批等待期间预算暂停，超时判定相应顺延。
 - 真实 `claude`/`codex` CLI 自行执行工具，本进程只能流式解析并审计 `tool_use` 事件，无法事中阻止其外部副作用；需要硬拦截时请使用 Pi RPC 或 OS 级沙箱。
 - TUI 运行期间尚无 `onEvent` 实时日志/耗时更新（`/run` 完成后一次性刷新）；自然语言输入仍为占位（PRD §5 交互以斜杠命令落地）。

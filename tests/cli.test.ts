@@ -160,7 +160,7 @@ describe('CLI', () => {
 
   test('B1 CLI verify --task prints audit for MEDIUM commands and executes them', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
-    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · 中危验收 · allowed=src/** · verify=touch src/mark.txt && test -f src/mark.txt\n`);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · 中危验收 · allowed=src/** · verify=touch src/mark.txt\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     const wt = path.join(dir, '.handoff/worktrees/T-01');
     fs.mkdirSync(path.join(wt, 'src'), { recursive: true });

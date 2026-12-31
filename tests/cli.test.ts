@@ -32,7 +32,7 @@ describe('CLI', () => {
 
   test('init scaffolds plan/PROGRESS/templates/.handoff and is idempotent', async () => {
     await run(['--dir', dir, 'init']);
-    for (const f of ['plan.md', 'PROGRESS.md', '.worktreeinclude', 'setup.local.sh', 'init.sh', '.handoff/runs', '.handoff/locks', '.handoff/worktrees']) {
+    for (const f of ['plan.md', 'PROGRESS.md', '.worktreeinclude', '.handoff/runs', '.handoff/locks', '.handoff/worktrees']) {
       expect(fs.existsSync(path.join(dir, f))).toBe(true);
     }
     expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].id).toBe('T-01');
@@ -56,7 +56,7 @@ describe('CLI', () => {
   });
 
   test('plan prints task envelopes and static partitioning waves', async () => {
-    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.ts · verify=true\n- [ ] T-02 · b · allowed=src/b.ts · verify=true\n- [ ] T-03 · c · allowed=src/a.ts · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.ts · verify=test -f plan.md\n- [ ] T-02 · b · allowed=src/b.ts · verify=test -f plan.md\n- [ ] T-03 · c · allowed=src/a.ts · verify=test -f plan.md\n`);
     const r = await run(['--dir', dir, 'plan', '--json']);
     expect(r.code).toBe(0);
     const p = JSON.parse(r.logs.join('\n'));
@@ -117,7 +117,7 @@ describe('CLI', () => {
 
   test('run exits 2 when a live job lock prevents re-entry', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
-    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=test -f plan.md\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
     acquireLock(dir, 'T-01', { pid: process.pid });
@@ -126,18 +126,16 @@ describe('CLI', () => {
     expect(r.logs.join('\n')).toContain('严禁重复拉起');
   });
 
-  test('S1 init on an empty directory creates an initial commit; run --mock then succeeds', async () => {
+  test('init leaves staging and first commit to the operator', async () => {
+    fs.writeFileSync(path.join(dir, 'private.txt'), 'mine');
     const r = await run(['--dir', dir, 'init']);
     expect(r.code).toBe(0);
-    expect(r.logs.join('\n')).toContain('初始提交');
-    const st = JSON.parse((await run(['--dir', dir, 'status', '--json'])).logs.join('\n'));
-    expect(st.git.head.length).toBe(7);
-    const rr = await run(['--dir', dir, 'run', '--mock']);
-    expect(rr.code).toBe(0);
-    expect(rr.logs.join('\n')).toContain('T-01 verified ✓');
+    expect(r.logs.join('\n')).toContain('手动提交初始基线');
+    expect(runCmd(['git', 'rev-parse', '--verify', 'HEAD'], { cwd: dir }).code).not.toBe(0);
+    expect(sh(['git', 'diff', '--cached', '--name-only']).stdout).toBe('');
   });
 
-  test('B1 CLI verify --task gates high-risk commands behind approval (deny does not execute; allow executes once)', async () => {
+  test('B1 CLI verify --task gates high-risk commands behind approval (denial and global allow leave files intact)', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
     fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · 高危验收 · allowed=src/** · verify=rm -f keep.txt\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
@@ -152,13 +150,13 @@ describe('CLI', () => {
     expect(denied.logs.join('\n')).toContain('未执行');
     expect(fs.existsSync(path.join(wt, 'keep.txt'))).toBe(true);
     const allowed = await run(['--dir', dir, 'verify', '--task', 'T-01', '--approval', 'allow']);
-    expect(allowed.code).toBe(0);
+    expect(allowed.code).toBe(1);
     expect(allowed.logs.join('\n')).toContain('风险=high');
-    expect(allowed.logs.join('\n')).toContain('rc=0');
-    expect(fs.existsSync(path.join(wt, 'keep.txt'))).toBe(false);
+    expect(allowed.logs.join('\n')).toContain('rc=126');
+    expect(fs.existsSync(path.join(wt, 'keep.txt'))).toBe(true);
   });
 
-  test('B1 CLI verify --task prints audit for MEDIUM commands and executes them', async () => {
+  test('B1 CLI verify --task prints audit and keeps verification read-only', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
     fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · 中危验收 · allowed=src/** · verify=touch src/mark.txt\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
@@ -166,16 +164,16 @@ describe('CLI', () => {
     fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
     sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
     const r = await run(['--dir', dir, 'verify', '--task', 'T-01']);
-    expect(r.code).toBe(0);
+    expect(r.code).toBe(1);
     const out = r.logs.join('\n');
     expect(out).toContain('风险=medium');
     expect(out).toContain('[审计] medium executed');
-    expect(fs.existsSync(path.join(wt, 'src/mark.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(wt, 'src/mark.txt'))).toBe(false);
   });
 
   test('R2-6 approve-medium merges historical pending records and approves them via Gate API', async () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
-    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/** · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/** · verify=test -f plan.md\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
     const auditDir = path.join(dir, '.handoff/audits');
@@ -199,7 +197,7 @@ describe('CLI', () => {
 
   test('tui command prints one snapshot in non-TTY and exits 0', () => {
     sh(['git', 'init', '-q']); sh(['git', 'config', 'user.email', 't@e']); sh(['git', 'config', 'user.name', 't']);
-    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=true\n`);
+    fs.writeFileSync(path.join(dir, 'plan.md'), `# P\n## 任务\n- [ ] T-01 · a · allowed=src/a.txt · verify=test -f plan.md\n`);
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     sh(['git', 'add', '-A']); sh(['git', 'commit', '-q', '-m', 'init']);
     const entry = path.resolve(import.meta.dir, '..', 'src', 'index.ts');

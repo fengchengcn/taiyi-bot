@@ -62,7 +62,7 @@ describe('cold-start context package (≤2,500 Tokens)', () => {
   test('read side hard-truncates PROGRESS at 100 lines and token budget truncation kicks in', () => {
     const longLine = '这是一条很长的历史记录用来撑爆上下文预算'.repeat(6);
     const big = PROGRESS_HEADER + '\n' + Array.from({ length: 150 }, (_, i) => `- 行 ${i} ${longLine}`).join('\n');
-    initRepo({ 'plan.md': makePlan([T('T-01', '写文件', 'allowed=src/a.txt · verify=true')]), 'PROGRESS.md': big });
+    initRepo({ 'plan.md': makePlan([T('T-01', '写文件', 'allowed=src/a.txt · verify=test -f README.md')]), 'PROGRESS.md': big });
     const ctx = buildColdStartContext(dir);
     expect(ctx.progressText.split('\n').length).toBe(100);
     expect(ctx.rawTokens).toBeGreaterThan(2500);
@@ -78,7 +78,7 @@ describe('cold-start context package (≤2,500 Tokens)', () => {
 
 describe('reconcile: locks, drift, conflicts', () => {
   test('live lock blocks reconcile; stale lock flagged [异常退出 · 待核查]', () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
     acquireLock(dir, 'T-01', { pid: process.pid });
     const rec1 = reconcile(dir);
     expect(rec1.liveLocks.length).toBe(1);
@@ -95,7 +95,7 @@ describe('reconcile: locks, drift, conflicts', () => {
 
   test('artifact/doc conflict keeps dual provenance and blocks flow', async () => {
     initRepo({
-      'plan.md': makePlan([`- [x] T-01 · 已完成任务 · allowed=src/a.txt · verify=true · evidence=.handoff/runs/T-01.md`]),
+      'plan.md': makePlan([`- [x] T-01 · 已完成任务 · allowed=src/a.txt · verify=test -f README.md · evidence=.handoff/runs/T-01.md`]),
       'PROGRESS.md': EMPTY_PROGRESS,
     });
     const rec = reconcile(dir);
@@ -169,7 +169,7 @@ describe('static file partitioning & bounded concurrency', () => {
 
   test('planEnvelopes builds envelopes with defaults, deps pruning, and taskIds filter', () => {
     const plan = parsePlan(makePlan([
-      `- [x] T-01 · 完成 · allowed=src/a.ts · verify=true · evidence=.handoff/runs/T-01.md`,
+      `- [x] T-01 · 完成 · allowed=src/a.ts · verify=test -f README.md · evidence=.handoff/runs/T-01.md`,
       `- [ ] T-02 · 依赖一 · allowed=src/b.ts · verify=bun test · budget=99 · deps=T-01`,
       `- [ ] T-03 · 三 · shared=src/common.ts · forbidden=docs/** · rollback=revert · verify=test -f x`,
     ]));
@@ -186,14 +186,14 @@ describe('static file partitioning & bounded concurrency', () => {
     expect(envs[1].stopCondition).toContain('test -f x');
     expect(planEnvelopes(plan, { taskIds: ['T-03'] }).map((e) => e.id)).toEqual(['T-03']);
     const depWaves = partitionTasks(planEnvelopes(parsePlan(makePlan([
-      T('T-01', 'a', 'allowed=src/a.ts · verify=true'),
-      T('T-02', 'b', 'allowed=src/b.ts · verify=true · deps=T-01'),
+      T('T-01', 'a', 'allowed=src/a.ts · verify=test -f README.md'),
+      T('T-02', 'b', 'allowed=src/b.ts · verify=test -f README.md · deps=T-01'),
     ]))));
     expect(depWaves.map((w) => w.map((t) => t.id))).toEqual([['T-01'], ['T-02']]);
   });
 
   test('bounded concurrency pool never exceeds maxConcurrency=3 and runs disjoint tasks concurrently', async () => {
-    const tasks = [1, 2, 3, 4, 5].map((i) => T(`T-0${i}`, `task ${i}`, `allowed=src/f${i}.txt · verify=true`));
+    const tasks = [1, 2, 3, 4, 5].map((i) => T(`T-0${i}`, `task ${i}`, `allowed=src/f${i}.txt · verify=test -f README.md`));
     initRepo({ 'plan.md': makePlan(tasks), 'PROGRESS.md': EMPTY_PROGRESS });
     let active = 0, maxActive = 0, calls = 0;
     const slow: WorkerAdapter = {
@@ -264,7 +264,7 @@ describe('six-step flow with MockAdapter (end-to-end)', () => {
     expect(doc.evidence.length).toBe(2);
     for (const e of doc.evidence) {
       expect(e.tag).toBe('[已观测]');
-      expect(e.commit).toBe(head);
+      expect(e.commit.startsWith(head)).toBe(true);
       expect(e.time).toBe('2026-12-31T10:00:00.000Z');
       expect(e.author).toBe('Coordinator');
       expect(e.path).toMatch(/^\.handoff\/runs\/T-0[12]\.md$/);
@@ -275,10 +275,10 @@ describe('six-step flow with MockAdapter (end-to-end)', () => {
     for (const id of ['T-01', 'T-02']) {
       const report = fs.readFileSync(path.join(dir, '.handoff/runs', `${id}.md`), 'utf8');
       expect(report).toContain(`# Run Report: ${id}`);
-      expect(report).toContain('Worker(mock)');
+      expect(report).toContain('Worker:mock');
       expect(report).toContain('[已观测]');
       expect(report).toContain('rc=0');
-      expect(report).toContain('未参与实现');
+      expect(report).toContain('Coordinator');
     }
     // isolated worktrees hold changes; locks released
     expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/a.txt'))).toBe(true);
@@ -298,7 +298,7 @@ describe('six-step flow with MockAdapter (end-to-end)', () => {
 
   test('re-run rejects duplicate task IDs / dangling refs before dispatch', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true'), T('T-01', 'dup', 'allowed=src/b.txt · verify=true')]),
+      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md'), T('T-01', 'dup', 'allowed=src/b.txt · verify=test -f README.md')]),
       'PROGRESS.md': EMPTY_PROGRESS,
     });
     const res = await runFlow(dir, { adapter: new MockAdapter() });
@@ -361,10 +361,10 @@ describe('gate / approval integration in execute', () => {
     fs.writeFileSync(path.join(dir, 'plan.md'), makePlan([T('T-01', '删除文件', 'allowed=src/** · verify=test ! -f src/del.txt')]));
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
     const resYes = await runFlow(dir, { adapter, approvalHandler: (req) => { prompts.push(req); return 'y'; } });
-    expect(resYes.ok).toBe(true);
-    expect(resYes.outcomes[0].verified).toBe(true);
+    expect(resYes.ok).toBe(false);
+    expect(resYes.outcomes[0].verified).toBe(false);
     expect(prompts.length).toBe(2);
-    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/del.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/del.txt'))).toBe(true);
     expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/keep.txt'))).toBe(true);
   });
 });
@@ -393,13 +393,13 @@ describe('vaccine 4 e2e: per-task budget aborts immediately and records', () => 
     expect(doc.active.some((a) => a.id === 'T-01' && a.status === '预算/超时中止')).toBe(true);
     expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].checked).toBe(false);
     // budget >15 is clamped
-    expect(planEnvelopes(parsePlan(makePlan([T('T-01', 'x', 'allowed=src/** · verify=true · budget=100')])))[0].budget.maxToolCalls).toBe(15);
+    expect(planEnvelopes(parsePlan(makePlan([T('T-01', 'x', 'allowed=src/** · verify=test -f README.md · budget=100')])))[0].budget.maxToolCalls).toBe(15);
   });
 });
 
 describe('vaccine 2 e2e: circuit breaker stops retry storm', () => {
   test('3 consecutive tool failures within 60s trip breaker, task blocked, later calls refused', async () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', '总是失败', 'allowed=src/** · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', '总是失败', 'allowed=src/** · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
     let executed = 0;
     const adapter: WorkerAdapter = {
       name: 'retry-storm',
@@ -421,7 +421,7 @@ describe('vaccine 2 e2e: circuit breaker stops retry storm', () => {
     expect(o.reason).toContain('熔断');
     expect(o.toolCalls).toBe(3);
     const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
-    expect(doc.active.some((a) => a.id === 'T-01' && a.status === '阻塞')).toBe(true);
+    expect(doc.active[0].status).toBe('阻塞');
     expect(doc.active[0].detail).toContain('熔断');
     expect(parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')).tasks[0].checked).toBe(false);
   });
@@ -445,12 +445,16 @@ describe('vaccine 2 e2e: circuit breaker stops retry storm', () => {
 
 describe('verifier role, self-approval ban, conflicts', () => {
   test('deterministic verifier refuses self-approval and checks all objective conditions', () => {
-    const task = planEnvelopes(parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')])))[0];
+    const task = planEnvelopes(parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')])))[0];
     const base = {
       task, evidenceRef: '.handoff/runs/T-01.md', commit: 'abc1234', currentHead: 'abc1234', worktree: dir, implementedBy: 'Worker:mock', reportPath: path.join(dir, '.handoff/runs/T-01.md'),
       workerResult: { ok: true, summary: 'ok', tokens: { input: 1, output: 1 }, toolCalls: 0 } as WorkerResult,
       verification: { code: 0, stdout: 'ok', stderr: '' },
     };
+    expect(new DeterministicVerifier('Coordinator').verify(base).verified).toBe(false);
+    fs.mkdirSync(path.dirname(base.reportPath), { recursive: true });
+    fs.writeFileSync(base.reportPath, 'actual output');
+    Object.assign(base, { snapshot: 'fixture-snapshot' });
     expect(new DeterministicVerifier('Coordinator').verify(base).verified).toBe(true);
     const self = new DeterministicVerifier('Worker:mock').verify(base);
     expect(self.verified).toBe(false);
@@ -459,14 +463,14 @@ describe('verifier role, self-approval ban, conflicts', () => {
     expect(new DeterministicVerifier().verify({ ...base, verification: { code: 1, stdout: '', stderr: 'fail' } }).verified).toBe(false);
     expect(new DeterministicVerifier().verify({ ...base, evidenceRef: '' }).verified).toBe(false);
     expect(new DeterministicVerifier().verify({ ...base, commit: 'old0000' }).verified).toBe(false);
-    const p = terminationPredicate(parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')])), [], 'abc1234');
+    const p = terminationPredicate(parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')])), [], 'abc1234');
     expect(p.done).toBe(false);
     expect(p.reasons.some((r) => r.includes('未执行'))).toBe(true);
   });
 
   test('verifier conflict records both provenances side by side and blocks', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', '有争议', 'allowed=src/a.txt · verify=true')]),
+      'plan.md': makePlan([T('T-01', '有争议', 'allowed=src/a.txt · verify=test -f README.md')]),
       'PROGRESS.md': EMPTY_PROGRESS,
     });
     const adapter = new MockAdapter({ script: { 'T-01': [{ write: { path: 'src/a.txt', content: 'x' } }] } });
@@ -509,7 +513,7 @@ describe('verifier role, self-approval ban, conflicts', () => {
   });
 
   test('termination predicate is external and objective (evidence, rc, version, verified)', () => {
-    const plan = parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')]));
+    const plan = parsePlan(makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]));
     const env = planEnvelopes(plan)[0];
     const mk = (over: Partial<TaskRunOutcome>): TaskRunOutcome => ({
       taskId: 'T-01', status: 'verified', verified: true, envelope: env, commit: 'abc1234', reportPath: path.join(dir, '.handoff/runs/T-01.md'),
@@ -521,7 +525,7 @@ describe('verifier role, self-approval ban, conflicts', () => {
     expect(terminationPredicate(plan, [mk({})], 'abc1234').done).toBe(true);
     fs.rmSync(path.join(dir, '.handoff/runs/T-01.md'));
     expect(terminationPredicate(plan, [mk({})], 'abc1234').done).toBe(false);
-    expect(terminationPredicate(plan, [mk({})], 'abc1234').reasons.some((r) => r.includes('证据文件不存在'))).toBe(true);
+    expect(terminationPredicate(plan, [mk({})], 'abc1234').reasons.some((r) => r.includes('证据文件或版本无效'))).toBe(true);
     fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), '# Run Report: T-01\n');
     expect(terminationPredicate(plan, [mk({ verified: false })], 'abc1234').done).toBe(false);
     expect(terminationPredicate(plan, [mk({ verification: { code: 1, stdout: '', stderr: '' } })], 'abc1234').done).toBe(false);
@@ -533,45 +537,45 @@ describe('verifier role, self-approval ban, conflicts', () => {
 
 describe('locks & baseline in execute', () => {
   test('live PID lock blocks launch without creating worktree', async () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
     acquireLock(dir, 'T-01', { pid: process.pid });
     const res = await runFlow(dir, { adapter: new MockAdapter() });
     expect(res.ok).toBe(false);
-    expect(res.outcomes[0].status).toBe('blocked');
-    expect(res.outcomes[0].reason).toContain('严禁重复拉起');
+    expect(res.outcomes).toEqual([]);
+    expect(res.errors.some((e) => e.includes('严禁重复拉起'))).toBe(true);
     expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01'))).toBe(false);
     expect(res.reconcile.liveLocks.length).toBe(1);
     const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
-    expect(doc.active.some((a) => a.id === 'T-01' && a.status === '阻塞')).toBe(true);
+    expect(doc.active).toEqual([]);
   });
 
   test('stale lock (exited PID) blocks and records [异常退出 · 待核查]', async () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
     fs.mkdirSync(path.join(dir, '.handoff/locks'), { recursive: true });
     fs.writeFileSync(lockPath(dir, 'T-01'), JSON.stringify({ taskId: 'T-01', pid: 99999999, startedAt: '2026-12-31T00:00:00Z' }));
     const res = await runFlow(dir, { adapter: new MockAdapter() });
     expect(res.ok).toBe(false);
-    expect(res.outcomes[0].status).toBe('blocked');
-    expect(res.outcomes[0].reason).toContain('[异常退出 · 待核查]');
+    expect(res.outcomes).toEqual([]);
+    expect(res.errors.some((e) => e.includes('异常退出作业锁'))).toBe(true);
     expect(res.reconcile.staleLocks.length).toBe(1);
     expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01'))).toBe(false);
     const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
-    expect(doc.active[0].detail).toContain('[异常退出 · 待核查]');
+    expect(doc.active).toEqual([]);
   });
 
   test('init.sh baseline failure blocks dispatch; worker never runs; lock released', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=true')]),
+      'plan.md': makePlan([T('T-01', 'a', 'allowed=src/a.txt · verify=test -f README.md')]),
       'PROGRESS.md': EMPTY_PROGRESS,
       'init.sh': '#!/usr/bin/env bash\nexit 7\n',
     });
     let ran = 0;
     const adapter: WorkerAdapter = { name: 'spy', run: async () => { ran++; return { ok: true, summary: '', tokens: { input: 0, output: 0 }, toolCalls: 0 }; } };
-    const res = await runFlow(dir, { adapter });
+    const res = await runFlow(dir, { adapter, approvalHandler: () => 'y' });
     expect(ran).toBe(0);
     expect(res.ok).toBe(false);
     expect(res.outcomes[0].status).toBe('blocked');
-    expect(res.outcomes[0].reason).toContain('init.sh 基线验证失败');
+    expect(res.outcomes[0].reason).toContain('基线 init.sh 未通过');
     expect(listLocks(dir).length).toBe(0);
   });
 
@@ -629,7 +633,7 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
     expect(res.ok).toBe(false);
   });
 
-  test('B1 approved high-risk verificationCommand executes once and can verify', async () => {
+  test('B1 approved high-risk verification still cannot change the tested tree', async () => {
     initRepo({
       'plan.md': makePlan([T('T-01', '高危验收', 'allowed=src/** · verify=rm -f keep.txt')]),
       'PROGRESS.md': EMPTY_PROGRESS,
@@ -638,20 +642,21 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
     let prompts = 0;
     const res = await runFlow(dir, { adapter: new MockAdapter(), approvalHandler: () => { prompts++; return 'y'; } });
     expect(prompts).toBe(1);
-    expect(res.ok).toBe(true);
-    expect(res.outcomes[0].verified).toBe(true);
-    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/keep.txt'))).toBe(false);
+    expect(res.ok).toBe(false);
+    expect(res.outcomes[0].verified).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/keep.txt'))).toBe(true);
   });
 
-  test('B1 MEDIUM verification command executes with audit recorded in outcome and pending batch file', async () => {
+  test('B1 MEDIUM verification writes are sandboxed and audited', async () => {
     initRepo({
       'plan.md': makePlan([T('T-01', '中危验收', 'allowed=src/** · verify=touch src/mark.txt')]),
       'PROGRESS.md': EMPTY_PROGRESS, 'src/keep.txt': 'k',
     });
     const res = await runFlow(dir, { adapter: new MockAdapter() });
-    expect(res.ok).toBe(true);
+    expect(res.ok).toBe(false);
     const o = res.outcomes[0];
-    expect(o.verified).toBe(true);
+    expect(o.verified).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.handoff/worktrees/T-01/src/mark.txt'))).toBe(false);
     expect(o.audits?.some((a) => a.risk === 'medium' && a.action === 'executed' && a.summary.includes('touch src/mark.txt'))).toBe(true);
     expect(res.mediumAudits?.length).toBe(1);
     expect(fs.existsSync(path.join(dir, '.handoff/audits/medium.json'))).toBe(true);
@@ -659,9 +664,9 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
 
   test('I2 parsePlan keeps unset budget/timeout undefined; planEnvelopes falls back to defaults and clamps maxToolCalls to 15', () => {
     const plan = parsePlan(makePlan([
-      T('T-01', '默认', 'allowed=src/a.ts · verify=true'),
-      T('T-02', '显式', 'allowed=src/b.ts · verify=true · budget=5 · timeout=60'),
-      T('T-03', '超限', 'allowed=src/c.ts · verify=true · budget=99'),
+      T('T-01', '默认', 'allowed=src/a.ts · verify=test -f README.md'),
+      T('T-02', '显式', 'allowed=src/b.ts · verify=test -f README.md · budget=5 · timeout=60'),
+      T('T-03', '超限', 'allowed=src/c.ts · verify=test -f README.md · budget=99'),
     ]));
     expect(plan.tasks[0].budget).toBeUndefined();
     expect(plan.tasks[0].timeout).toBeUndefined();
@@ -678,7 +683,7 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
 
   test('I2 runFlow applies .taiyi-bot.json budget defaults to tasks without explicit budget', async () => {
     initRepo({
-      'plan.md': makePlan([T('T-01', '配置预算', 'allowed=src/** · verify=true')]),
+      'plan.md': makePlan([T('T-01', '配置预算', 'allowed=src/** · verify=test -f README.md')]),
       'PROGRESS.md': EMPTY_PROGRESS,
       '.taiyi-bot.json': JSON.stringify({ budget: { maxToolCalls: 1, timeoutSeconds: 30 } }),
     });
@@ -694,25 +699,25 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
   });
 
   test('S6 terminationPredicate checks evidence file existence and version for already-checked tasks', () => {
-    const plan = parsePlan(makePlan([`- [x] T-01 · done · allowed=src/a.txt · verify=true · evidence=.handoff/runs/T-01.md`]));
+    const plan = parsePlan(makePlan([`- [x] T-01 · done · allowed=src/a.txt · verify=test -f README.md · evidence=.handoff/runs/T-01.md`]));
     fs.mkdirSync(path.join(dir, '.handoff/runs'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), 'ok');
     const good = renderProgress({ ...parseProgress(EMPTY_PROGRESS), evidence: [{ taskId: 'T-01', tag: '[已观测]', commit: 'abc1234', time: 't', author: 'a', path: '.handoff/runs/T-01.md', summary: 's' }] });
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), good);
-    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).done).toBe(true);
-    expect(terminationPredicate(plan, [], 'other12', undefined, dir).reasons.some((r) => r.includes('证据版本'))).toBe(true);
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).done).toBe(false);
+    expect(terminationPredicate(plan, [], 'other12', undefined, dir).reasons.some((r) => r.includes('缺少版本化验收记录'))).toBe(true);
     fs.rmSync(path.join(dir, '.handoff/runs/T-01.md'));
-    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('证据文件不存在'))).toBe(true);
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('证据文件或被测快照无法读取'))).toBe(true);
     fs.writeFileSync(path.join(dir, '.handoff/runs/T-01.md'), 'ok');
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), EMPTY_PROGRESS);
-    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('缺少可追溯证据记录'))).toBe(true);
+    expect(terminationPredicate(plan, [], 'abc1234', undefined, dir).reasons.some((r) => r.includes('缺少版本化验收记录'))).toBe(true);
   });
 
   test('S8 dependent task is skipped and marked blocked when prerequisite fails', async () => {
     initRepo({
       'plan.md': makePlan([
         T('T-01', '前置', 'allowed=src/a.txt · verify=test -f src/a.txt'),
-        T('T-02', '后继', 'allowed=src/b.txt · verify=test -f src/b.txt · deps=T-01'),
+        T('T-02', '后继', 'allowed=src/b.txt · verify=cmp src/a.txt src/b.txt · deps=T-01'),
       ]),
       'PROGRESS.md': EMPTY_PROGRESS,
     });
@@ -735,12 +740,12 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
     initRepo({
       'plan.md': makePlan([
         T('T-01', '前置', 'allowed=src/a.txt · verify=test -f src/a.txt'),
-        T('T-02', '后继', 'allowed=src/b.txt · verify=test -f src/b.txt · deps=T-01'),
+        T('T-02', '后继', 'allowed=src/b.txt · verify=cmp src/a.txt src/b.txt · deps=T-01'),
       ]),
       'PROGRESS.md': EMPTY_PROGRESS,
     });
     const adapter = new MockAdapter({ script: {
-      'T-01': [{ write: { path: 'src/a.txt', content: 'a' } }], 'T-02': [{ write: { path: 'src/b.txt', content: 'b' } }],
+      'T-01': [{ write: { path: 'src/a.txt', content: 'a' } }], 'T-02': [{ write: { path: 'src/b.txt', content: 'a' } }],
     } });
     const res = await runFlow(dir, { adapter });
     expect(res.ok).toBe(true);
@@ -751,7 +756,7 @@ describe('M4 fixes: B1 gate on verification, I2 config defaults, S6 predicate, S
 
 describe('R2 fixes: adapter timeout/abort and medium audit merge', () => {
   test('R2-I3 runFlow enforces task timeout over adapter.run and aborts signal', async () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', '挂起', 'allowed=src/a.txt · verify=true · timeout=1')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', '挂起', 'allowed=src/a.txt · verify=test -f README.md · timeout=1')]), 'PROGRESS.md': EMPTY_PROGRESS });
     let aborted = false;
     const adapter: WorkerAdapter = {
       name: 'hang',
@@ -769,7 +774,7 @@ describe('R2 fixes: adapter timeout/abort and medium audit merge', () => {
   }, 8000);
 
   test('R2-6 runFlow merges new medium audits with historical pending records', async () => {
-    initRepo({ 'plan.md': makePlan([T('T-01', '中危写入', 'allowed=src/** · verify=true')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    initRepo({ 'plan.md': makePlan([T('T-01', '中危写入', 'allowed=src/** · verify=test -f README.md')]), 'PROGRESS.md': EMPTY_PROGRESS });
     const auditDir = path.join(dir, '.handoff/audits');
     fs.mkdirSync(auditDir, { recursive: true });
     const historical = { time: '2026-01-01T00:00:00.000Z', taskId: 'T-00', tool: 'bash', risk: 'medium', action: 'executed', summary: 'historical cmd', reason: 'hist' };
@@ -804,7 +809,7 @@ describe('R7 verification runtime', () => {
 describe('watermark auto archive on handoff', () => {
   test('red-line PROGRESS triggers archivePhase then slim rewrite', async () => {
     const n = 90;
-    const taskLines = Array.from({ length: n }, (_, i) => T(`T-${String(i + 1).padStart(2, '0')}`, `任务 ${i + 1}`, 'allowed=src/** · verify=true'));
+    const taskLines = Array.from({ length: n }, (_, i) => T(`T-${String(i + 1).padStart(2, '0')}`, `任务 ${i + 1}`, 'allowed=src/** · verify=test -f README.md'));
     initRepo({ 'plan.md': makePlan(taskLines), 'PROGRESS.md': EMPTY_PROGRESS });
     // inflate PROGRESS with 60 active rows (each known task) to cross >100 lines
     const rows = Array.from({ length: n }, (_, i) => `| T-${String(i + 1).padStart(2, '0')} | 进行中 | worker | row ${i} |`).join('\n');

@@ -3,18 +3,22 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
-import { parsePlan, parseProgress, validatePlan } from './doc/parser.ts';
-import { archivePhase, waterLevel, validateReadback } from './doc/writer.ts';
+import { formatPlanTask, parsePlan, parseProgress, validatePlan } from './doc/parser.ts';
+import { archivePhase, publishDocuments, recoverDocuments, waterLevel, validateReadback } from './doc/writer.ts';
 import { defaultPlanTemplate, EMPTY_PROGRESS } from './doc/templates.ts';
-import { detectGitState, listLocks, git } from './core/worktree.ts';
-import { runFlow, verifyProject, planEnvelopes, partitionTasks, runVerificationCommand, type RunFlowOptions } from './core/orchestrator.ts';
+import { detectGitState, listLocks, git, acquireLock, releaseLock, readLock } from './core/worktree.ts';
+import { runFlow, verifyProject, planEnvelopes, partitionTasks, runVerificationCommand, validVerification, locate, type RunFlowOptions } from './core/orchestrator.ts';
 import { MockAdapter, createAdapterForRole, loadConfig, estimateCost, type MockStep, type WorkerAdapter, type AdapterDeps, type AdapterTokens } from './core/adapter.ts';
 import { Gate, mergeMediumAudits, type ApprovalHandler, type ApprovalRequest } from './core/gate.ts';
-import { runTui } from './ui/App.ts';
+import { digest, worktreePatch } from './core/evidence.ts';
+import { cleanTerminal, runTui } from './ui/App.ts';
 const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
 用法: taiyi-bot [--dir <项目目录>] <命令> [选项]
 命令:
-  init      初始化 plan.md / PROGRESS.md 与 .handoff 目录及引导脚本模板
+  init      初始化 plan.md / PROGRESS.md 与 .handoff 目录
+  direct    直连执行获准的单条命令（不建档，使用 --command）
+  set-verify  更新 --task 的验收标准（--verify、--summary），保留 DEC 与历史证据
+  recover   显式复核已退出的项目锁并重放待完成的文档事务
   status    显示 Git 现场、PROGRESS 水位、任务、锁与适配器配置
   plan      解析 plan.md，输出任务信封与静态分区批次
   run       执行六步状态机（定位→对账→计划→实施→验收→交接）
@@ -25,7 +29,7 @@ const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
   help      显示本帮助
 通用选项: --dir, -C <path>  --json
 run 选项: --mock  --script <file>（MockAdapter JSON 脚本）  --adapter <pi|mock|claude|codex>  --model <id>
-           --task <T-xx,...>  --max-concurrency <n>（硬上限 3）  --approval <interactive|deny|allow>
+           --task <T-xx,...>  --max-concurrency <n>（硬上限 3）  --approval <interactive|deny|请求指纹>
            --phase <name>  --summary <text>
 配置: 默认读取项目内 .taiyi-bot.json（角色路由 coordinator / worker / adapters / budget / pricing）。`;
 interface ParsedArgs { command: string; dir: string; flags: Record<string, string | boolean | string[]>; rest: string[] }
@@ -33,9 +37,10 @@ export function parseArgs(argv: string[]): ParsedArgs { const flags: Record<stri
   let dir = process.cwd(), command = '';
   for (let i = 0; i < argv.length; i++) { const a = argv[i];
     if (a === '--help' || a === '-h') { command = command || 'help'; continue; }
+    if (a === '--resume') { flags.resume = true; continue; }
     if (a === '--mock') { flags.mock = true; continue; }
     if (a === '--json') { flags.json = true; continue; }
-    if (a === '--dir' || a === '-C' || ['--script', '--adapter', '--model', '--max-concurrency', '--approval', '--phase', '--summary'].includes(a)) { const v = argv[i + 1]; if (v === undefined) throw new Error(`选项 ${a} 缺少值`);
+    if (a === '--dir' || a === '-C' || ['--command','--write','--content','--keep-constraints','--verify','--script', '--adapter', '--model', '--max-concurrency', '--approval', '--phase', '--summary'].includes(a)) { const v = argv[i + 1]; if (v === undefined) throw new Error(`选项 ${a} 缺少值`);
       i++; if (a === '--dir' || a === '-C') dir = path.resolve(v); else flags[a.slice(2)] = v; continue; }
     if (a === '--task') { const v = argv[i + 1]; if (v === undefined) throw new Error('选项 --task 缺少值');
       i++; const prev = Array.isArray(flags.task) ? flags.task : [];
@@ -50,16 +55,14 @@ export function cmdInit(dir: string): number { fs.mkdirSync(dir, { recursive: tr
   const created: string[] = [];
   for (const [name, content] of [['PROGRESS.md', EMPTY_PROGRESS], ['plan.md', defaultPlanTemplate(path.basename(dir))]] as Array<[string, string]>) { const file = path.join(dir, name);
     if (!fs.existsSync(file)) { fs.writeFileSync(file, content); created.push(name); } }
-  for (const t of ['.worktreeinclude', 'setup.local.sh', 'init.sh']) if (copyTemplate(dir, t)) created.push(t);
+  for (const t of ['.worktreeinclude']) if (copyTemplate(dir, t)) created.push(t);
   for (const d of ['.handoff/runs', '.handoff/locks', '.handoff/worktrees']) fs.mkdirSync(path.join(dir, d), { recursive: true });
   if (!fs.existsSync(path.join(dir, '.git'))) git(dir, ['init', '-q']);
-  if (git(dir, ['rev-parse', '--verify', 'HEAD']).code !== 0) { git(dir, ['add', '-A']);
-    const commit = git(dir, ['-c', 'user.email=taiyi-bot@local', '-c', 'user.name=taiyi-bot', 'commit', '-q', '-m', 'chore: initialize project-handoff baseline']);
-    if (commit.code === 0) created.push('初始提交'); else console.error(`初始提交失败（请手动提交基线）：${commit.stderr.trim()}`); }
   const state = detectGitState(dir);
   console.log(created.length ? `已初始化：${created.join(', ')}` : '已存在完整 project-handoff 结构，无需初始化');
   console.log(`项目目录：${dir}${state.isRepo ? `（分支 ${state.branch} @ ${state.head}）` : ''}`);
-  return 0; }
+  if (!state.head) console.log('请审阅并手动提交初始基线后再运行任务');
+  return state.isRepo ? 0 : 1; }
 export function collectStatus(dir: string) { const gitState = detectGitState(dir), progressPath = path.join(dir, 'PROGRESS.md'), planPath = path.join(dir, 'plan.md');
   const progressRaw = fs.existsSync(progressPath) ? fs.readFileSync(progressPath, 'utf8') : '', progressText = progressRaw.split('\n').slice(0, 100).join('\n');
   const lines = progressRaw ? progressRaw.replace(/\n$/, '').split('\n').length : 0;
@@ -93,17 +96,44 @@ export function cmdPlan(dir: string, asJson: boolean, taskIds?: string[]): numbe
     for (const e of w) console.log(`  ${e.id} ${e.title} | allowed=${e.allowedPaths.join(',')} | forbidden=${e.forbiddenPaths.join(',') || '-'} | verify=${e.verificationCommand} | budget=${e.budget.maxToolCalls}次/${e.budget.timeoutSeconds}s | rollback=${e.rollback}${e.deps.length ? ` | deps=${e.deps.join(',')}` : ''}`); });
   if (errors.length) { console.error(`计划校验失败：\n- ${errors.join('\n- ')}`); return 1; }
   return 0; }
-async function readApproval(): Promise<'y' | 'n'> { const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return await new Promise((resolve) => { const ask = () => rl.question('  允许执行? [y/n/d] ', (ans) => {
-      const a = ans.trim().toLowerCase();
-      if (a === 'y' || a === 'n') { rl.close(); resolve(a); }
-      else if (a === 'd') { console.log('  （Diff 视图：非交互 CLI 不展示完整 Diff，请到 worktree 查看 git diff）'); ask(); }
-      else ask(); });
-    ask(); }); }
-export function createApprovalHandler(mode: string, tty: boolean): ApprovalHandler { if (mode === 'allow') return () => 'y';
-  if (mode === 'deny') return () => ({ decision: 'n', reason: '非交互模式默认拒绝高危操作' });
-  if (mode === 'interactive' && tty) return async (req: ApprovalRequest) => { console.log('\n' + (req.message ?? `[闸门] ${req.taskId ?? 'Worker'} 请求执行 ${req.tool}，[y] 允许 / [n] 拒绝`)); return await readApproval(); };
-  return () => ({ decision: 'n', reason: '无交互终端，默认拒绝高危操作' }); }
+async function readApproval(req?: ApprovalRequest): Promise<'y' | 'n'> {
+  if (req?.signal?.aborted) return 'n';
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return await new Promise((done) => {
+    let result: 'y' | 'n' = 'n';
+    const cancel = () => rl.close();
+    req?.signal?.addEventListener('abort', cancel, { once: true });
+    rl.once('close', () => { req?.signal?.removeEventListener('abort', cancel); done(result); });
+    const ask = () => rl.question('  允许执行? [y/n/d] ', (ans) => {
+      const key = ans.trim().toLowerCase();
+      if (key === 'y' || key === 'n') { result = key; rl.close(); return; }
+      if (key === 'd' && req?.worktree) try { console.log(cleanTerminal(worktreePatch(req.worktree).slice(0, 12_000))); } catch (error) { console.log((error as Error).message); }
+      ask();
+    });
+    ask();
+  });
+}
+export function approvalFingerprint(req: ApprovalRequest): string {
+  return digest(JSON.stringify([req.taskId ?? null, req.tool, req.decision.normalized, req.worktree ?? null]));
+}
+export function createApprovalHandler(mode: string, tty: boolean): ApprovalHandler {
+  let used = false, pending = Promise.resolve();
+  return (request) => {
+    const fingerprint = approvalFingerprint(request);
+    if (request.signal?.aborted) return { decision: 'n', reason: '审批已取消' };
+    if (!used && /^[a-f0-9]{64}$/.test(mode) && mode === fingerprint) { used = true; return 'y'; }
+    if (mode === 'interactive' && tty) {
+      const result = pending.then(() => {
+        if (request.signal?.aborted) return 'n' as const;
+        console.log(cleanTerminal(request.message ?? request.decision.normalized));
+        return readApproval(request);
+      });
+      pending = result.then(() => {});
+      return result;
+    }
+    return { decision: 'n', reason: `逐次审批未获授权，请求指纹 ${fingerprint}` };
+  };
+}
 export async function cmdRun(dir: string, flags: ParsedArgs['flags']): Promise<number> { const config = loadConfig(dir), deps: AdapterDeps = {};
   let adapter: WorkerAdapter;
   if (flags.mock || flags.script) { let script: Record<string, MockStep[]> | undefined;
@@ -114,7 +144,8 @@ export async function cmdRun(dir: string, flags: ParsedArgs['flags']): Promise<n
     if (typeof flags.model === 'string') merged.worker.model = flags.model;
     adapter = createAdapterForRole('worker', merged, deps); }
   const mode = typeof flags.approval === 'string' ? flags.approval : (process.stdin.isTTY ? 'interactive' : 'deny');
-  const opts: RunFlowOptions = { adapter, approvalHandler: createApprovalHandler(mode, !!process.stdin.isTTY), config, taskIds: flags.task as string[] | undefined,
+  if (flags.resume && (!Array.isArray(flags.task) || flags.task.length !== 1)) throw new Error('--resume 需要指定一个 --task');
+  const opts: RunFlowOptions = { adapter, resume: !!flags.resume, approvalHandler: createApprovalHandler(mode, !!process.stdin.isTTY), config, taskIds: flags.task as string[] | undefined,
     maxConcurrency: flags['max-concurrency'] ? Number(flags['max-concurrency']) : undefined,
     phase: typeof flags.phase === 'string' ? flags.phase : undefined, summary: typeof flags.summary === 'string' ? flags.summary : undefined, };
   const res = await runFlow(dir, opts);
@@ -127,9 +158,9 @@ export async function cmdRun(dir: string, flags: ParsedArgs['flags']): Promise<n
       if (res.handoff.errors.length) console.log(`交接错误：${res.handoff.errors.join('；')}`); }
     if (res.errors.length) console.log(`错误/阻塞：\n- ${[...new Set(res.errors)].join('\n- ')}`);
     console.log(`终止谓词：${res.terminal.done ? '通过 ✓' : '未通过 ✗'}${res.allVerified ? '（全部任务 verified）' : ''}`);
-    await cmdApproveMedium(dir, mode, !!process.stdin.isTTY); }
+    await cmdApproveMedium(dir, mode === 'interactive' ? 'interactive' : 'deny', !!process.stdin.isTTY); }
   if (res.ok) return 0;
-  return res.outcomes.some((o) => o.status === 'blocked' && /严禁重复拉起|异常退出/.test(o.reason ?? '')) ? 2 : 1; }
+  return res.errors.some((e) => /严禁重复拉起|异常退出/.test(e)) ? 2 : 1; }
 export async function cmdVerify(dir: string, flags: ParsedArgs['flags']): Promise<number> { const taskId = Array.isArray(flags.task) ? flags.task[0] : typeof flags.task === 'string' ? flags.task : undefined;
   if (taskId) { const planPath = path.join(dir, 'plan.md');
     if (!fs.existsSync(planPath)) { console.error('plan.md 不存在'); return 1; }
@@ -144,7 +175,10 @@ export async function cmdVerify(dir: string, flags: ParsedArgs['flags']): Promis
     for (const a of run.audit) console.log(`  [审计] ${a.risk} ${a.action}: ${a.summary}`);
     if (run.verification.stdout.trim()) console.log(run.verification.stdout.trim());
     if (run.verification.stderr.trim()) console.error(run.verification.stderr.trim());
-    return run.verification.code === 0 ? 0 : 1; }
+    if (run.verification.code !== 0) return 1;
+    const verified = verifyProject(dir).tasks.find((entry) => entry.id === taskId)?.evidenceExists;
+    if (!verified) console.error('命令执行通过，仍缺少当前快照的有效核验证据');
+    return verified ? 0 : 1; }
   const v = verifyProject(dir);
   if (flags.json) console.log(JSON.stringify(v, null, 2));
   else { console.log(`外部确定性终止谓词：${v.ok ? '通过 ✓' : '未通过 ✗'}`);
@@ -153,11 +187,23 @@ export async function cmdVerify(dir: string, flags: ParsedArgs['flags']): Promis
   return v.ok ? 0 : 1; }
 export function cmdArchive(dir: string, flags: ParsedArgs['flags']): number { const phase = typeof flags.phase === 'string' ? flags.phase : `phase-${new Date().toISOString().slice(0, 10)}`;
   const summary = typeof flags.summary === 'string' ? flags.summary : '阶段归档';
-  const res = archivePhase(dir, { phase, summary });
+  const res = withDocuments(dir, () => {
+    const selection = flags['keep-constraints'];
+    const existing = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).constraints;
+    const indices = typeof selection === 'string' && selection !== 'none' ? selection.split(',').map(Number) : [];
+    if (indices.some((index) => !Number.isInteger(index) || index < 1 || index > existing.length)) throw new Error('约束索引无效');
+    return archivePhase(dir, { phase, summary, keepConstraints: selection === undefined ? undefined : [...new Set(indices)].map((i) => existing[i - 1]) });
+  });
   if (!res.ok) { console.error(`归档失败：${res.errors.join('；')}`); return 1; }
   console.log(`已归档到 ${res.archivePath}（PROGRESS.md 现有 ${res.progressLines} 行）`);
   return 0; }
-export async function cmdApproveMedium(dir: string, mode: string, tty: boolean): Promise<number> { const file = path.join(dir, '.handoff', 'audits', 'medium.json');
+export async function cmdApproveMedium(dir: string, mode: string, tty: boolean): Promise<number> {
+  const lock = acquireLock(dir, 'project');
+  if (!lock.ok) throw new Error(lock.error);
+  try { return await approveMediumLocked(dir, mode, tty); }
+  finally { releaseLock(dir, 'project', { pid: process.pid }); }
+}
+async function approveMediumLocked(dir: string, mode: string, tty: boolean): Promise<number> { const file = path.join(dir, '.handoff', 'audits', 'medium.json');
   if (!fs.existsSync(file)) { if (mode === 'allow' || mode === 'interactive') console.log('无待批量审批的中危操作'); return 0; }
   let audits: any[] = [];
   try { audits = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { audits = []; }
@@ -180,10 +226,19 @@ export async function cmdApproveMedium(dir: string, mode: string, tty: boolean):
   return 0; }
 export async function cmdTui(dir: string, flags: ParsedArgs['flags']): Promise<number> { const config = loadConfig(dir), adapter = flags.mock ? new MockAdapter() : createAdapterForRole('worker', config);
   return await runTui(dir, { adapter, config,
-    runActions: { async run(approvalHandler) {
-        const res = await runFlow(dir, { adapter, config, approvalHandler });
+    runActions: { async ask(question, approvalHandler, signal) {
+        const coordinator = flags.mock ? new MockAdapter() : createAdapterForRole('coordinator', config), gate = new Gate({ approvalHandler });
+        const result = await coordinator.run({ taskId: 'T-00', projectDir: dir, worktree: dir, signal, reportPath: '',
+          prompt: '回答用户关于项目的只读问题。\n' + question.slice(0, 1000) + '\n' + locate(dir).text,
+          envelope: { id: 'T-00', title: '只读问答', allowedPaths: [], forbiddenPaths: ['**'], verificationCommand: '', stopCondition: '给出文本说明', budget: { maxToolCalls: 0, timeoutSeconds: 120 } },
+        }, { callTool: async () => ({ ok: false, risk: 'high', executed: false, reason: '只读问答不开放工具' }),
+          authorizeModel: async (model) => (await gate.execute({ tool: 'model_session', args: { model } }, { worktree: dir, taskId: 'T-00', signal }, () => ({ ok: true }))).ok,
+          writeReport: () => {} });
+        return { ok: result.ok, lines: [result.error ?? result.summary] };
+      }, async run(approvalHandler, onEvent, signal) {
+        const res = await runFlow(dir, { adapter, config, approvalHandler, onEvent, signal });
         const model = res.outcomes[0]?.tokens.model;
-        const tokens = res.outcomes.reduce<AdapterTokens>((acc, o) => ({ input: acc.input + o.tokens.input, output: acc.output + o.tokens.output, model: acc.model }), { input: 0, output: 0, model });
+        const tokens = res.outcomes.reduce<AdapterTokens>((acc, o) => ({ input: acc.input + o.tokens.input, output: acc.output + o.tokens.output, model: acc.model, costUsd: (acc.costUsd ?? 0) + estimateCost(o.tokens, config) }), { input: 0, output: 0, model });
         return { ok: res.ok, tokens, lines: [`[run] ${res.ok ? '完成' : '未完成'}：${res.outcomes.map((o) => `${o.taskId}=${o.status}`).join(' ') || res.errors[0] || ''}`, ...res.outcomes.map((o) => `  ${o.taskId} ${o.status}${o.reason ? ' — ' + o.reason : ''}`)] };
       },
       async verify() { const v = verifyProject(dir); return { ok: v.ok, lines: [`[verify] ${v.ok ? '通过' : '未通过：' + v.errors.join('；')}`] }; },
@@ -192,12 +247,59 @@ export async function cmdTui(dir: string, flags: ParsedArgs['flags']): Promise<n
       async status() { const s = collectStatus(dir); return { ok: true, lines: [`[status] ${s.lines} 行 / ${s.level}`] }; },
       async approve() { const code = await cmdApproveMedium(dir, 'allow', false); return { ok: code === 0, lines: ['[approve] 已处理待审批中危操作'] }; },
     }, }); }
+function withDocuments<T>(dir: string, action: () => T, recover = false): T {
+  const lock = acquireLock(dir, 'project', { force: recover });
+  if (!lock.ok) throw new Error(lock.error);
+  try { recoverDocuments(dir); return action(); }
+  finally { releaseLock(dir, 'project', { pid: process.pid }); }
+}
+function cmdSetVerify(dir: string, flags: ParsedArgs['flags']): number {
+  const id = (flags.task as string[] | undefined)?.[0], next = typeof flags.verify === 'string' ? flags.verify : '';
+  const reason = typeof flags.summary === 'string' ? flags.summary.trim() : '';
+  if (!id || !reason || !validVerification(next) || /[\r\n·]/.test(next)) throw new Error('需要 --task、有效的 --verify 和 --summary');
+  return withDocuments(dir, () => {
+    const plan = parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8')), task = plan.tasks.find((t) => t.id === id);
+    if (!task) throw new Error(`未知任务：${id}`);
+    if (task.verify === next) return 0;
+    let number = 1;
+    const dec = () => `decisions/DEC-${String(number).padStart(2, '0')}.md`;
+    while (fs.existsSync(path.join(dir, dec()))) number++;
+    const record = dec(), now = new Date().toISOString(), head = detectGitState(dir).headFull, lines = plan.raw.split('\n');
+    const meta = { ...task.meta, decision: record }; delete (meta as Record<string,string>).evidence;
+    lines[task.line] = formatPlanTask({ ...task, checked: false, verify: next, meta });
+    publishDocuments(dir, { [record]: `# ${id} 验收规则变更\n\n- [已观测] ${now} | CLI 操作者 | ${head}\n- 原验收：${JSON.stringify(task.verify)}\n- 新验收：${JSON.stringify(next)}\n- 原证据：${task.meta.evidence ?? '无'}\n- 原验收状态：${task.checked ? '已勾选' : '待验证'}\n- 原因：${JSON.stringify(reason)}\n`, 'plan.md': lines.join('\n') });
+    console.log(record); return 0;
+  });
+}
+async function cmdDirect(dir: string, flags: ParsedArgs['flags']): Promise<number> {
+  const write = typeof flags.write === 'string' ? flags.write : undefined;
+  const command = typeof flags.command === 'string' ? flags.command : '';
+  if ((!write && !command.trim()) || (write && command) || (write && typeof flags.content !== 'string'))
+    throw new Error('使用 --command 执行只读命令，或使用 --write <路径> --content <内容> 写入一个文件');
+  const approvalHandler = createApprovalHandler(String(flags.approval ?? 'interactive'), !!process.stdin.isTTY);
+  const call = write ? { tool: 'write_file', args: { path: write, content: flags.content } } : { tool: 'bash', args: { command } };
+  const result = await new Gate({ approvalHandler }).execute(call, { worktree: dir, projectDir: dir, allowedPaths: write ? [write] : undefined, readOnly: !write });
+  console.log(result.result?.output ?? result.error ?? result.reason);
+  return result.ok ? 0 : 1;
+}
 export async function main(argv: string[]): Promise<number> { let parsed: ParsedArgs;
   try { parsed = parseArgs(argv); } catch (err) { console.error((err as Error).message); return 1; }
   const { command, dir, flags } = parsed;
   try { switch (command) {
       case 'help': console.log(HELP); return 0;
       case 'init': return cmdInit(dir);
+      case 'direct': return await cmdDirect(dir, flags);
+      case 'set-verify': return cmdSetVerify(dir, flags);
+      case 'recover': return withDocuments(dir, () => {
+        const id = (flags.task as string[] | undefined)?.[0];
+        if (id) {
+          if (!/^T-\d{2,}$/.test(id)) throw new Error('非法任务 ID');
+          const task = readLock(dir, id);
+          if (task?.alive) throw new Error('对应作业依然存活');
+          if (task) releaseLock(dir, id, { pid: task.pid });
+        }
+        console.log('项目文档事务已复核'); return 0;
+      }, true);
       case 'status': return cmdStatus(dir, !!flags.json);
       case 'plan': return cmdPlan(dir, !!flags.json, flags.task as string[] | undefined);
       case 'run': return await cmdRun(dir, flags);

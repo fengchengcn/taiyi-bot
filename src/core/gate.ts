@@ -1,12 +1,13 @@
 /** 硬权限闸门：工具 + Bash 词法级拦截、分级审批、任务预算与熔断器。 */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { runIsolated } from './process.ts';
 export type Risk = 'low' | 'medium' | 'high';
 export interface ToolCall { tool: string; args?: Record<string, any>; id?: string }
 export interface ToolResult { ok?: boolean; exitCode?: number; output?: string; error?: string }
-export interface GateContext { worktree: string; projectDir?: string; taskId?: string; allowedPaths?: string[]; forbiddenPaths?: string[]; reportPath?: string }
+export interface GateContext { worktree: string; projectDir?: string; taskId?: string; allowedPaths?: string[]; forbiddenPaths?: string[]; reportPath?: string; signal?: AbortSignal; readOnly?: boolean; control?: boolean }
 export interface GateDecision { risk: Risk; reason: string; normalized: string; writes: string[]; segments: string[] }
-export interface ApprovalRequest { taskId?: string; tool: string; decision: GateDecision; message?: string }
+export interface ApprovalRequest { taskId?: string; tool: string; decision: GateDecision; message?: string; signal?: AbortSignal; worktree?: string }
 export type ApprovalAnswer = 'y' | 'n' | { decision: 'y' | 'n'; reason?: string };
 export type ApprovalHandler = (req: ApprovalRequest) => ApprovalAnswer | Promise<ApprovalAnswer>;
 export interface GateAudit { time: string; taskId?: string; tool: string; risk: Risk; action: string; summary: string; reason?: string; approved?: boolean }
@@ -23,7 +24,8 @@ export class BudgetTracker { readonly maxToolCalls: number; readonly timeoutSeco
   elapsedMs(): number { return Math.max(0, (this.pausedAt !== null ? this.pausedAt : this.now()) - this.startAt - this.pausedTotal); }
   remainingMs(): number { return this.timeoutSeconds * 1000 - this.elapsedMs(); }
   remainingCalls(): number { return this.maxToolCalls - this.used; }
-  ensureAvailable(): void { if (this.elapsedMs() > this.timeoutSeconds * 1000) throw new BudgetExceededError('timeout', `任务超时（>${this.timeoutSeconds}s），中止`);
+  ensureTime(): void { if (this.elapsedMs() >= this.timeoutSeconds * 1000) throw new BudgetExceededError('timeout', `任务超时（≥${this.timeoutSeconds}s），中止`); }
+  ensureAvailable(): void { this.ensureTime();
     if (this.used >= this.maxToolCalls) throw new BudgetExceededError('toolCalls', `工具调用预算耗尽（${this.used}/${this.maxToolCalls}），中止`); }
   consume(): void { this.ensureAvailable(); this.used++; } }
 export class CircuitBreaker { private failures = new Map<string, number[]>(); private openKeys = new Set<string>(); readonly threshold: number; readonly windowMs: number; private now: () => number;
@@ -52,7 +54,7 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
     if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: cur }); pendingRedirect = null; } else tokens.push(cur); cur = ''; inToken = false; };
   const flushSegment = () => { flushToken(); if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: '' }); pendingRedirect = null; }
     if (tokens.length || redirects.length) { segments.push({ tokens, redirects, pipeIn: pipeNext }); tokens = []; redirects = []; }
-    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i]; if (quote) { if (quote === '"' && c === '\\' && i + 1 < input.length) { const nxt = input[i + 1]; if (nxt === '$' || nxt === '`' || nxt === '"' || nxt === '\\' || nxt === '\n') { cur += nxt; i++; continue; } cur += '\\'; continue; } if (c === quote) quote = null; else cur += c; continue; }
+    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i]; if (quote) { if (quote === '"' && c === '\\' && i + 1 < input.length) { const nxt = input[i + 1]; if (nxt === '$' || nxt === '`' || nxt === '"' || nxt === '\\' || nxt === '\n') { if (nxt !== '\n') cur += nxt; i++; continue; } cur += '\\'; continue; } if (c === quote) quote = null; else cur += c; continue; }
     if (c === "'" || c === '"') { quote = c; inToken = true; continue; }
     if (c === '\\' && i + 1 < input.length) { cur += input[++i]; inToken = true; continue; }
     if (c === ' ' || c === '\t' || c === '\r') { flushToken(); continue; }
@@ -84,9 +86,9 @@ function classifyWrite(worktree: string, rawPath: string, ctx: GateContext): Cmd
   const t = realTarget(worktree, rawPath);
   if (!t.inside) { if (ctx.projectDir && (t.abs === path.resolve(ctx.projectDir, 'plan.md') || t.abs === path.resolve(ctx.projectDir, 'PROGRESS.md')))
       return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] };
-    if (ctx.reportPath && t.abs === path.resolve(ctx.reportPath)) return { risk: 'medium', reason: '写入专属汇报文件', writes: [rawPath] };
     return { risk: 'high', reason: `跨出 worktree 写入：${rawPath}`, writes: [rawPath] }; }
   if (t.rel === 'plan.md' || t.rel === 'PROGRESS.md') return { risk: 'high', reason: '单写者：Worker 禁止写入 plan.md/PROGRESS.md', writes: [rawPath] };
+  if (/^(?:\.git|\.handoff|plan\.md|progress\.md|decisions)(?:\/|$)/i.test(t.rel)) return { risk: 'high', reason: '控制面路径禁止写入', writes: [rawPath] };
   return classifyAllowedWrite(t.rel, rawPath, ctx, '写入文件（可回滚）'); }
 function evalWrites(reason: string, list: string[], ctx: GateContext): CmdEval {
   const targets = list.filter((a) => !a.startsWith('-'));
@@ -267,9 +269,7 @@ export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision
     for (const p of paths) { const t = realTarget(ctx.worktree, p);
       const protectedDoc = (ctx.projectDir && (t.abs === path.resolve(ctx.projectDir, 'PROGRESS.md') || t.abs === path.resolve(ctx.projectDir, 'plan.md'))) || t.rel === 'plan.md' || t.rel === 'PROGRESS.md';
       if (protectedDoc) return dec('high', '单写者：Worker 禁止写入 plan.md/PROGRESS.md', p, paths);
-      if (!t.inside) { const report = (ctx.reportPath && t.abs === path.resolve(ctx.reportPath)) || (ctx.projectDir && t.abs === path.resolve(ctx.projectDir, '.handoff/runs', `${ctx.taskId}.md`));
-        if (report) { if (best.risk === 'low') best = dec('medium', '写入专属汇报文件', paths.join(','), paths); continue; }
-        return dec('high', `跨出 worktree 写入：${p}`, p, paths); }
+      if (!t.inside) return dec('high', `跨出 worktree 写入：${p}`, p, paths);
       const e = classifyAllowedWrite(t.rel, p, ctx, '文件写入（可回滚）');
       if (e.risk === 'high') return dec('high', e.reason, p, paths);
       if (e.risk === 'medium') best = dec('medium', e.reason, paths.join(','), paths); }
@@ -277,29 +277,57 @@ export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision
   if (['read_file', 'list_dir', 'glob', 'grep', 'search', 'read'].includes(tool)) return dec('low', `只读工具 ${call.tool}`, String(args.path ?? args.pattern ?? ''));
   return dec('high', `未知工具 ${call.tool}（无法判定按高危）`, JSON.stringify(args)); }
 export function approvalPrompt(req: ApprovalRequest): string { return `[闸门] ${req.taskId ?? 'Worker'} 请求执行 ${req.tool}${req.decision.normalized ? ' ' + req.decision.normalized : ''}（${req.decision.reason}），[y] 允许 / [n] 拒绝 / [d] 查看 Diff`; }
-const TRUSTED_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin', path.dirname(process.execPath)].filter((d, i, a) => d && a.indexOf(d) === i);
+const TRUSTED_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin', ...(/^bun(?:\.exe)?$/.test(path.basename(process.execPath)) ? [path.dirname(process.execPath)] : [])].filter((d, i, a) => d && a.indexOf(d) === i);
 const SAFE_ENV_KEYS = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'TERM'];
-function cleanEnv(): Record<string, string> { const env: Record<string, string> = { PATH: TRUSTED_DIRS.join(':') };
+export function cleanEnv(): Record<string, string> { const env: Record<string, string> = { PATH: TRUSTED_DIRS.join(':') };
   for (const k of SAFE_ENV_KEYS) if (process.env[k] !== undefined) env[k] = process.env[k]!; return env; }
+export function resolveBunExecutable(runtime: string, configured?: string): string | null {
+  const candidate = configured ?? (/^bun(?:\.exe)?$/.test(path.basename(runtime)) ? runtime : null);
+  if (!candidate || !path.isAbsolute(candidate)) return null;
+  try { const stat = fs.statSync(candidate); return stat.isFile() && !!(stat.mode & 0o111) ? fs.realpathSync(candidate) : null; }
+  catch { return null; }
+}
 function resolveTrustedExe(name: string): string | null { if (!name || name.includes('/') || name.includes('\\')) return null;
-  if (name === 'bun') { try { const st = fs.statSync(process.execPath); if (st.isFile() && (st.mode & 0o111)) return process.execPath; } catch { /* fall through */ } }
+  if (name === 'bun') {
+    const bun = resolveBunExecutable(process.execPath, process.env.TAIYI_BUN_EXECUTABLE);
+    if (bun) return bun;
+  }
   for (const d of TRUSTED_DIRS) { const p = path.join(d, name); try { const st = fs.statSync(p); if (st.isFile() && (st.mode & 0o111)) return p; } catch { /* next */ } }
   return null; }
+function brokerWrite(file: string, content: string): void {
+  if (fs.existsSync(file) && !fs.statSync(file).isFile()) throw new Error('写入目标不是普通文件');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = path.join(path.dirname(file), `.taiyi-write-${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(temp, content, { flag: 'wx', mode: fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o644 });
+    fs.renameSync(temp, file);
+  } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+}
 export async function defaultExecutor(call: ToolCall, ctx: GateContext, timeoutMs = 60_000): Promise<ToolResult> { const args = call.args ?? {}, tool = call.tool.toLowerCase();
+  if (ctx.signal?.aborted) return { ok: false, exitCode: 125, error: '已取消' };
   if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const command = String(args.command ?? args.cmd ?? ''), env = cleanEnv();
     let cmd: string[] | null = null;
     if (!shellSyntaxRisk(command)) { const lex = lexCommand(command);
       if (!lex.error && lex.segments.length === 1 && lex.segments[0].redirects.length === 0) { const toks = lex.segments[0].tokens, exe = toks.length ? resolveTrustedExe(toks[0]) : null; if (exe) cmd = [exe, ...toks.slice(1)]; } }
+    if (!cmd && evaluateToolCall(call, ctx).risk !== 'high') return { ok: false, exitCode: 127, error: '命令不在可信运行时路径' };
     if (!cmd) { const bash = resolveTrustedExe('bash'); if (!bash) return { ok: false, exitCode: 127, error: '找不到可信 shell（bash）' }; cmd = [bash, '-c', command]; }
-    const proc = Bun.spawnSync(cmd, { cwd: ctx.worktree, stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs, env });
-    const out = new TextDecoder().decode(proc.stdout ?? new Uint8Array()) + new TextDecoder().decode(proc.stderr ?? new Uint8Array());
-    return { ok: proc.exitCode === 0, exitCode: proc.exitCode ?? 128, output: out }; }
-  if (['write_file', 'create_file', 'write'].includes(tool)) { const p = path.resolve(ctx.worktree, String(args.path ?? args.file_path)); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, String(args.content ?? ''));
+    const decision = evaluateToolCall(call, ctx);
+    const writes = ctx.readOnly || decision.risk !== 'medium' ? [] : decision.writes.map((p) => realTarget(ctx.worktree, p).abs);
+    const r = await runIsolated(cmd, { cwd: ctx.worktree, env, timeoutMs, signal: ctx.signal, writes });
+    return { ok: r.code === 0, exitCode: r.code, output: r.stdout + r.stderr }; }
+  if (['write_file', 'create_file', 'write','edit_file', 'replace_in_file', 'str_replace', 'edit'].includes(tool)) {
+    const p = realTarget(ctx.worktree, String(args.path ?? args.file_path)).abs;
+    if (ctx.readOnly || classifyWrite(ctx.worktree, p, ctx).risk === 'high') return { ok: false, error: '禁止写入该路径' };
+  }
+  if (['write_file', 'create_file', 'write'].includes(tool)) { const p = realTarget(ctx.worktree, String(args.path ?? args.file_path)).abs; brokerWrite(p, String(args.content ?? ''));
     return { ok: true, output: `wrote ${args.path ?? args.file_path}` }; }
-  if (['edit_file', 'replace_in_file', 'str_replace', 'edit'].includes(tool)) { const p = path.resolve(ctx.worktree, String(args.path ?? args.file_path)), prev = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+  if (['edit_file', 'replace_in_file', 'str_replace', 'edit'].includes(tool)) { const p = realTarget(ctx.worktree, String(args.path ?? args.file_path)).abs, prev = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
     const next = args.old !== undefined ? prev.replace(String(args.old), String(args.new ?? '')) : String(args.content ?? args.new ?? '');
-    fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, next); return { ok: true, output: `edited ${args.path ?? args.file_path}` }; }
-  if (['read_file', 'read'].includes(tool)) { const p = path.resolve(ctx.worktree, String(args.path ?? args.file_path)); return { ok: true, output: fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '' }; }
+    brokerWrite(p, next); return { ok: true, output: `edited ${args.path ?? args.file_path}` }; }
+  if (['read_file', 'read'].includes(tool)) { const t = realTarget(ctx.worktree, String(args.path ?? args.file_path));
+    if (!t.inside || /^(\.git|\.handoff|\.env[^/]*)(?:\/|$)/i.test(t.rel)) return { ok: false, error: '禁止读取该路径' };
+    if (!fs.existsSync(t.abs) || !fs.statSync(t.abs).isFile() || fs.statSync(t.abs).size > 1024 * 1024) return { ok: false, error: '文件不存在、类型不支持或超过 1 MiB' };
+    return { ok: true, output: fs.readFileSync(t.abs, 'utf8') }; }
   return { ok: false, error: `unsupported tool ${call.tool}` }; }
 export class Gate { readonly audits: GateAudit[] = []; budget?: BudgetTracker; breaker: CircuitBreaker; approvalHandler?: ApprovalHandler; private now: () => number;
   constructor(o: { approvalHandler?: ApprovalHandler; budget?: BudgetTracker; breaker?: CircuitBreaker; now?: () => number } = {}) { this.approvalHandler = o.approvalHandler; this.budget = o.budget; this.breaker = o.breaker ?? new CircuitBreaker(); this.now = o.now ?? (() => Date.now()); }
@@ -308,12 +336,13 @@ export class Gate { readonly audits: GateAudit[] = []; budget?: BudgetTracker; b
   approveMediumBatch(): GateAudit[] { const p = this.pendingMediumAudits(); for (const a of p) a.approved = true; return p; }
   private record(a: Omit<GateAudit, 'time'>): void { this.audits.push({ time: new Date(this.now()).toISOString(), ...a }); }
   async execute(call: ToolCall, ctx: GateContext, exec?: (call: ToolCall, ctx: GateContext) => Promise<ToolResult> | ToolResult): Promise<GateRunResult> { const decision = this.evaluate(call, ctx);
+    if (ctx.signal?.aborted) return { ok: false, risk: decision.risk, reason: '已取消', executed: false, denied: true, error: '已取消' };
     const keys = [ctx.taskId ? `task:${ctx.taskId}` : '', `tool:${ctx.taskId ?? 'anon'}:${call.tool}`].filter(Boolean);
     const openKey = keys.find((k) => this.breaker.isOpen(k));
     if (openKey) { const error = `熔断器已打开：${openKey} 60 秒内连续失败 3 次，停止重试并转阻塞`;
       this.record({ taskId: ctx.taskId, tool: call.tool, risk: decision.risk, action: 'blocked', summary: decision.normalized, reason: error });
       return { ok: false, risk: decision.risk, reason: error, executed: false, breakerOpen: true, error }; }
-    try { this.budget?.ensureAvailable(); } catch (err) { if (err instanceof BudgetExceededError) return { ok: false, risk: decision.risk, reason: err.message, executed: false, budgetExceeded: true, error: err.message };
+    try { if (ctx.control) this.budget?.ensureTime(); else this.budget?.ensureAvailable(); } catch (err) { if (err instanceof BudgetExceededError) return { ok: false, risk: decision.risk, reason: err.message, executed: false, budgetExceeded: true, error: err.message };
       throw err; }
     if (decision.risk === 'high') { if (!this.approvalHandler) {
         const error = `权限闸门拒绝（无人工审批通道）：${decision.reason}`;
@@ -321,15 +350,18 @@ export class Gate { readonly audits: GateAudit[] = []; budget?: BudgetTracker; b
         return { ok: false, risk: 'high', reason: decision.reason, executed: false, denied: true, error }; }
       this.budget?.pause();
       let answer: ApprovalAnswer;
-      try { answer = await this.approvalHandler({ taskId: ctx.taskId, tool: call.tool, decision, message: approvalPrompt({ taskId: ctx.taskId, tool: call.tool, decision }) }); }
-      finally { this.budget?.resume(); }
+      let cancel: (() => void) | undefined;
+      const cancelled = new Promise<ApprovalAnswer>((resolve) => { cancel = () => resolve({ decision: 'n', reason: '已取消' }); ctx.signal?.addEventListener('abort', cancel, { once: true }); });
+      try { answer = await Promise.race([this.approvalHandler({ taskId: ctx.taskId, tool: call.tool, decision, signal: ctx.signal, worktree: ctx.worktree, message: approvalPrompt({ taskId: ctx.taskId, tool: call.tool, decision }) }), cancelled]); }
+      finally { if (cancel) ctx.signal?.removeEventListener('abort', cancel); this.budget?.resume(); }
       const allowed = typeof answer === 'string' ? answer === 'y' : answer.decision === 'y';
-      if (!allowed) { const why = typeof answer === 'object' && answer.reason ? answer.reason : '用户拒绝';
+      if (!allowed) { for (const key of keys) this.breaker.recordFailure(key); const why = typeof answer === 'object' && answer.reason ? answer.reason : '用户拒绝';
         const error = `权限闸门拒绝：${decision.reason}（原因：${why}）`;
         this.record({ taskId: ctx.taskId, tool: call.tool, risk: 'high', action: 'denied', summary: decision.normalized, reason: why, approved: false });
         return { ok: false, risk: 'high', reason: decision.reason, executed: false, denied: true, error }; }
       this.record({ taskId: ctx.taskId, tool: call.tool, risk: 'high', action: 'approved', summary: decision.normalized, reason: decision.reason, approved: true }); }
-    try { this.budget?.consume(); } catch (err) { if (err instanceof BudgetExceededError) return { ok: false, risk: decision.risk, reason: err.message, executed: false, budgetExceeded: true, error: err.message };
+    if (ctx.signal?.aborted) return { ok: false, risk: decision.risk, reason: '已取消', executed: false, denied: true, error: '已取消' };
+    try { if (ctx.control) this.budget?.ensureTime(); else this.budget?.consume(); } catch (err) { if (err instanceof BudgetExceededError) return { ok: false, risk: decision.risk, reason: err.message, executed: false, budgetExceeded: true, error: err.message };
       throw err; }
     let result: ToolResult | undefined, failure = false, thrown: unknown = null;
     try { result = await (exec ?? defaultExecutor)(call, ctx); failure = !!(result && (result.ok === false || (result.exitCode !== undefined && result.exitCode !== 0))); }

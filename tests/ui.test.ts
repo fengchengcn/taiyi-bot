@@ -71,7 +71,7 @@ describe('TUI state and pure rendering', () => {
     expect(out2).toContain('[tool] bash ls');
     expect(out2).toContain('[verify] rc=0');
     const l2 = out2.split('\n');
-    expect(l2[28]).toContain('[闸门]');
+    expect(l2[28]).toContain('[y]允许');
     expect(l2[28]).toContain('[y]允许 / [n]拒绝 / [d]查看Diff');
     expect(l2[29]).toContain('> /run');
     // color mode emits ANSI
@@ -111,7 +111,7 @@ describe('TUI state and pure rendering', () => {
     expect(out).toContain('Token 1000000/1000000');
     expect(out).toContain('$18.0000');
     const s2 = createAppState(dir); // tokens persisted to .handoff/tokens.json
-    expect(s2.tokens).toEqual({ input: 1_000_000, output: 1_000_000 });
+    expect(s2.tokens).toMatchObject({ input: 1_000_000, output: 1_000_000, costUsd: 18 });
     expect(s2.costUsd).toBe(18);
   });
 
@@ -141,17 +141,17 @@ describe('TUI state and pure rendering', () => {
     expect(output).toContain('/plan  /run  /verify  /archive  /approve  /status');
   });
 
-  test('S4 refreshState runs drift detection, persists downgrade via validation, and displays it', () => {
+  test('S4 refreshState displays drift without writing evidence', () => {
     const old = renderProgress({ ...parseProgress(EMPTY_PROGRESS), evidence: [{ taskId: 'T-01', tag: '[已观测]', commit: 'deadbee', time: '2026-12-31 10:00', author: 'Worker-1', path: '.handoff/runs/T-01.md', summary: 'old' }] });
     initRepo(plan, old);
     const s = createAppState(dir);
-    expect(s.message).toContain('漂移降级');
+    expect(s.message).toContain('漂移');
     expect(s.message).toContain('待重新验证');
     expect(s.progressText).toContain('[待重新验证 · 代码已变更');
     expect(renderApp(s, { width: 100, height: 30 })).toContain('[待重新验证 · 代码已变更');
     const saved = fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8');
-    expect(saved).toContain('[待重新验证 · 代码已变更');
-    expect(parseProgress(saved).evidence[0].stale).toBe(true);
+    expect(saved).toBe(old);
+    expect(parseProgress(saved).evidence[0].stale).toBeFalsy();
   });
 
   test('refreshState preserves selection, tab, logs and pending approval', () => {

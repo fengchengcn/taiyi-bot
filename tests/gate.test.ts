@@ -125,7 +125,7 @@ describe('tool-level gate evaluation', () => {
     expect(ev('write_file', { path: 'PROGRESS.md' }).risk).toBe('high');
     expect(ev('write_file', { path: 'plan.md' }).risk).toBe('high');
     expect(ev('write_file', { path: path.join(root, 'PROGRESS.md') }).risk).toBe('high');
-    expect(ev('write_file', { path: path.join(root, '.handoff/runs/T-01.md') }).risk).toBe('medium');
+    expect(ev('write_file', { path: path.join(root, '.handoff/runs/T-01.md') }).risk).toBe('high');
     expect(ev('delete_file', { path: 'src/a.ts' }).risk).toBe('high');
     expect(ev('apply_patch', { patch: '*** Update File: src/a.ts\nfoo' }).risk).toBe('medium');
     expect(ev('apply_patch', { patch: '*** Update File: /etc/passwd' }).risk).toBe('high');

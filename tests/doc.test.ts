@@ -25,7 +25,7 @@ describe('doc parser', () => {
     const plan = parsePlan(defaultPlanTemplate('demo'));
     expect(plan.tasks.length).toBe(1);
     expect(plan.tasks[0].id).toBe('T-01');
-    expect(plan.tasks[0].verify).toBe('echo ok');
+    expect(plan.tasks[0].verify).toBe('test -f src/result.txt');
     expect(validatePlan(plan)).toEqual([]);
     const prog = parseProgress(EMPTY_PROGRESS);
     expect(Object.keys(prog.handoff).length).toBe(4);
@@ -222,7 +222,7 @@ describe('archive compression', () => {
     expect(prog.archive.length).toBe(1);
     expect(prog.archive[0]).toContain('docs/archive/phase-1.md');
     const plan = fs.readFileSync(path.join(dir, 'plan.md'), 'utf8');
-    expect(plan).not.toContain('- [x] T-01');
+    expect(plan).toContain('- [x] T-01');
     expect(plan).toContain('docs/archive/phase-1.md');
     // second archive increments phase number
     const res2 = archivePhase(dir, { phase: 'Phase 2', summary: 'second' });
@@ -244,7 +244,7 @@ describe('archive compression', () => {
     expect(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8').split('\n').length - 1).toBeLessThanOrEqual(100);
   });
 
-  test('R2-5 applyProgressPatchAuto filters references to tasks removed by archive before retry', () => {
+  test('archive keeps durable acceptance pointers', () => {
     const n = 90;
     const taskLines = [`- [x] T-01 · done · allowed=src/** · verify=true · evidence=.handoff/runs/T-01.md`,
       ...Array.from({ length: n - 1 }, (_, i) => `- [ ] T-${String(i + 2).padStart(2, '0')} · task ${i + 2} · allowed=src/** · verify=true`)].join('\n');
@@ -257,10 +257,10 @@ describe('archive compression', () => {
     }, { summary: '归档后重试' });
     expect(res.ok).toBe(true);
     const plan = parsePlan(fs.readFileSync(path.join(dir, 'plan.md'), 'utf8'));
-    expect(plan.tasks.some((t) => t.id === 'T-01')).toBe(false);
+    expect(plan.tasks.some((t) => t.id === 'T-01' && !!t.meta.evidence)).toBe(true);
     const doc = parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8'));
-    expect(doc.evidence.length).toBe(0);
-    expect(doc.active.length).toBe(0);
+    expect(doc.evidence[0]?.taskId).toBe('T-01');
+    expect(doc.active.some((item) => item.id === 'T-01')).toBe(true);
     expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(true);
   });
 
@@ -271,7 +271,7 @@ describe('archive compression', () => {
     fs.writeFileSync(path.join(dir, 'PROGRESS.md'), renderProgress(doc));
     const res = archivePhase(dir, { phase: 'Bad', summary: 'bad', acceptedTasks: ['T-01'] });
     expect(res.ok).toBe(false);
-    expect(res.errors.some((e) => e.includes('活跃项超过 15 条'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('悬空引用'))).toBe(true);
     expect(parseProgress(fs.readFileSync(path.join(dir, 'PROGRESS.md'), 'utf8')).active.length).toBe(20);
     expect(fs.existsSync(path.join(dir, 'docs/archive/phase-1.md'))).toBe(false);
   });

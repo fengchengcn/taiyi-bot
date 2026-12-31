@@ -62,7 +62,7 @@ describe('git state detection', () => {
 });
 
 describe('worktree bootstrap (vaccine 3: .worktreeinclude sync)', () => {
-  test('creates worktree/branch, syncs untracked config, runs setup.local.sh and init.sh', () => {
+  test('creates worktree/branch and syncs config without launching ungated hooks', () => {
     addLocalConfig();
     const res = createWorktree(dir, 'T-01');
     expect(res.branch).toBe('taiyi/T-01');
@@ -73,9 +73,8 @@ describe('worktree bootstrap (vaccine 3: .worktreeinclude sync)', () => {
     expect(fs.readFileSync(path.join(res.path, '.env.local'), 'utf8')).toBe('LOCAL=1\n');
     expect(fs.readFileSync(path.join(res.path, 'localcfg/sub/a.json'), 'utf8')).toBe('{"x":1}');
     expect(fs.readFileSync(path.join(res.path, 'node_modules/pkg/index.js'), 'utf8')).toBe('module.exports=1');
-    expect(fs.readFileSync(path.join(res.path, 'setup-ran.txt'), 'utf8').trim()).toBe('ready');
-    expect(res.setup?.code).toBe(0);
-    expect(res.init?.code).toBe(0);
+    expect(res.setup).toBeNull();
+    expect(res.init).toBeNull();
     expect(res.baselineOk).toBe(true);
     expect(res.synced).toContain('.env');
     expect(res.synced).toContain('localcfg');
@@ -83,21 +82,11 @@ describe('worktree bootstrap (vaccine 3: .worktreeinclude sync)', () => {
     expect(git(dir, ['show-ref', '--verify', 'refs/heads/taiyi/T-01']).code).toBe(0);
     expect(git(res.path, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim()).toBe('taiyi/T-01');
     // setup.local.sh itself is not committed into worktree
-    expect(fs.existsSync(path.join(res.path, 'setup-ran.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(res.path, 'setup-ran.txt'))).toBe(false);
   });
 
-  test('fails clearly when setup.local.sh exits non-zero', () => {
-    addLocalConfig();
-    fs.writeFileSync(path.join(dir, 'setup.local.sh'), '#!/usr/bin/env bash\nexit 3\n');
-    expect(() => createWorktree(dir, 'T-02')).toThrow(/setup\.local\.sh 失败/);
-  });
-
-  test('reports baselineOk=false when init.sh baseline fails; still returns worktree info', () => {
-    addLocalConfig();
-    fs.writeFileSync(path.join(dir, 'init.sh'), '#!/usr/bin/env bash\nexit 1\n');
-    const res = createWorktree(dir, 'T-03');
-    expect(res.init?.code).toBe(1);
-    expect(res.baselineOk).toBe(false);
+  test('worktree include rejects out-of-tree manifest entries', () => {
+    expect(() => createWorktree(dir, 'T-02', { manifest: '../' })).toThrow('同步边界拒绝');
   });
 
   test('rejects duplicate worktree unless reuse; removes worktree and optional branch', () => {
@@ -168,7 +157,7 @@ describe('drift detection', () => {
     expect(res.downgraded).toEqual(['T-01']);
     expect(renderProgress(res.doc!)).toContain('[待重新验证 · 代码已变更');
     expect(res.doc!.evidence.find((e) => e.taskId === 'T-02')!.stale).toBeFalsy();
-    expect(commitMatches(head.slice(0, 5), head)).toBe(true);
+    expect(commitMatches(head.slice(0, 5), head)).toBe(false);
     expect(detectDrift(dir, 'deadbee').drifted).toBe(true);
     expect(detectDrift(dir, head).drifted).toBe(false);
   });

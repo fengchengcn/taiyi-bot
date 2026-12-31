@@ -1,6 +1,7 @@
 /** 确定性 Markdown 渲染、JSON Patch 应用、原子写回、水位线与归档压缩。 */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { realTarget } from '../core/gate.ts';
 import { PROGRESS_LIMITS, PROGRESS_HEADER, archiveTemplate } from './templates.ts';
 import { parseProgress, parsePlan, validateProgress, validatePlan, renderEvidenceLine, formatPlanTask, type ProgressDoc, type EvidenceItem, type PlanDoc, type PlanTask, type Handoff, type ActiveItem } from './parser.ts';
 export type WaterLevel = 'safe' | 'yellow' | 'red';
@@ -38,16 +39,16 @@ export function renderProgress(doc: ProgressDoc): string { const lines = [PROGRE
   lines.push('', '## 5. 归档索引');
   if (doc.archive.length === 0) lines.push('- 暂无归档阶段'); else for (const a of doc.archive.slice(-PROGRESS_LIMITS.archive)) lines.push(`- ${a}`);
   return lines.join('\n') + '\n'; }
-export function writeProgressDoc(projectDir: string, doc: ProgressDoc, opts: { knownTaskIds?: string[] } = {}): WriteResult { const file = path.join(projectDir, 'PROGRESS.md'), known = new Set(opts.knownTaskIds ?? []);
+export function writeProgressDoc(projectDir: string, doc: ProgressDoc, opts: { knownTaskIds?: string[]; dryRun?: boolean } = {}): WriteResult { const file = path.join(projectDir, 'PROGRESS.md'), known = new Set(opts.knownTaskIds ?? []);
   if (opts.knownTaskIds === undefined) { const planFile = path.join(projectDir, 'plan.md'); if (fs.existsSync(planFile)) for (const t of parsePlan(fs.readFileSync(planFile, 'utf8')).tasks) known.add(t.id); }
   const errors = validateProgress(doc, known.size ? known : undefined), text = renderProgress(doc);
   const lines = text.split('\n').length - 1, level = waterLevel(lines);
   const warnings = level === 'yellow' ? [`PROGRESS.md 行数 ${lines} 处于黄线（81–100），请清理过期约束`] : [];
   if (level === 'red') return { ok: false, text, lines, level, errors: [...errors, `PROGRESS.md 超过红线 ${PROGRESS_LIMITS.hard} 行（当前 ${lines}），拒绝写回，请执行 /archive`], warnings, needsArchive: true };
   if (errors.length) return { ok: false, text, lines, level, errors, warnings };
-  writeTextAtomic(file, text);
+  if (!opts.dryRun) writeTextAtomic(file, text);
   return { ok: true, text, lines, level, errors: [], warnings }; }
-export function writeProgress(projectDir: string, patch: ProgressPatch, opts: { knownTaskIds?: string[] } = {}): WriteResult { const file = path.join(projectDir, 'PROGRESS.md'), raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+export function writeProgress(projectDir: string, patch: ProgressPatch, opts: { knownTaskIds?: string[]; dryRun?: boolean } = {}): WriteResult { const file = path.join(projectDir, 'PROGRESS.md'), raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   return writeProgressDoc(projectDir, applyProgressPatch(parseProgress(raw), patch), opts); }
 export function applyProgressPatchAuto(projectDir: string, patch: ProgressPatch, opts: { knownTaskIds?: string[]; autoArchive?: boolean; summary?: string } = {}): WriteResult { const res = writeProgress(projectDir, patch, opts);
   if (res.ok || !res.needsArchive || opts.autoArchive === false) return res;
@@ -77,16 +78,49 @@ export function applyPlanPatch(plan: PlanDoc, patch: PlanPatch): { plan: PlanDoc
   const updated = parsePlan(lines.join('\n'));
   if (errors.length === 0) errors.push(...validatePlan(updated));
   return { plan: updated, lines, errors }; }
-export function writePlanPatch(projectDir: string, patch: PlanPatch): WriteResult { const file = path.join(projectDir, 'plan.md');
+export function writePlanPatch(projectDir: string, patch: PlanPatch, dryRun = false): WriteResult { const file = path.join(projectDir, 'plan.md');
   if (!fs.existsSync(file)) return { ok: false, errors: ['plan.md 不存在'], warnings: [] };
   const { lines, errors } = applyPlanPatch(parsePlan(fs.readFileSync(file, 'utf8')), patch);
   if (errors.length) return { ok: false, errors, warnings: [] };
-  const text = lines.join('\n'); writeTextAtomic(file, text);
+  const text = lines.join('\n'); if (!dryRun) writeTextAtomic(file, text);
   return { ok: true, text, errors: [], warnings: [] }; }
+function sameVersion(left: string, right: string): boolean {
+  return left === right || (/^[a-f0-9]{7,64}$/i.test(left) && /^[a-f0-9]{7,64}$/i.test(right) &&
+    (left.startsWith(right) || right.startsWith(left)));
+}
+export type DocumentChanges = Record<string, string>;
+function transactionPath(dir: string): string {
+  const relative = '.handoff/document-transaction.json', location = realTarget(dir, relative);
+  if (!location.inside || location.rel !== relative) throw new Error('文档事务控制路径包含符号链接或越界');
+  return path.join(dir, relative);
+}
+export function recoverDocuments(dir: string): void {
+  const journal = transactionPath(dir);
+  if (!fs.existsSync(journal)) return;
+  const changes = JSON.parse(fs.readFileSync(journal, 'utf8')) as DocumentChanges;
+  const entries = Object.entries(changes);
+  for (const [file, text] of entries) {
+    if (!/^(?:plan\.md|PROGRESS\.md|docs\/archive\/phase-\d+\.md|decisions\/DEC-\d+\.md)$/.test(file) || typeof text !== 'string')
+      throw new Error('无效的文档事务');
+    const root = fs.realpathSync(dir), parent = path.dirname(path.join(root, file));
+    let probe = parent;
+    while (!fs.existsSync(probe)) probe = path.dirname(probe);
+    const rel = path.relative(root, fs.realpathSync(probe));
+    if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('文档事务目标越界');
+  }
+  for (const [file, text] of entries) writeTextAtomic(path.join(dir, file), text);
+  fs.unlinkSync(journal);
+}
+export function publishDocuments(dir: string, changes: DocumentChanges): void {
+  const journal = transactionPath(dir);
+  if (fs.existsSync(journal)) throw new Error('已有待恢复文档事务');
+  writeTextAtomic(journal, JSON.stringify(changes));
+  recoverDocuments(dir);
+}
 export function validateReadback(progressText: string, head: string): string[] { const doc = parseProgress(progressText), errors: string[] = [];
   const labels: Record<keyof Handoff, string> = { when: '何时/谁/在哪/交付什么', verified: '已验证/证据/未验证', parallel: '并行/未提交/不可重跑作业', next: '下一步/成功标准/解阻人' };
   for (const key of Object.keys(labels) as (keyof Handoff)[]) if (!doc.handoff[key].trim()) errors.push(`首次接手回读：交接四问缺少「${labels[key]}」`);
-  for (const e of doc.evidence) if (!e.stale && e.commit && e.commit !== head) errors.push(`首次接手回读：证据 ${e.taskId} 版本 ${e.commit} 与当前 HEAD ${head} 不一致`);
+  for (const e of doc.evidence) if (!e.stale && e.commit && !sameVersion(e.commit, head)) errors.push(`首次接手回读：证据 ${e.taskId} 版本 ${e.commit} 与当前 HEAD ${head} 不一致`);
   return errors; }
 export interface ArchiveResult { ok: boolean; archivePath?: string; errors: string[]; progressLines?: number }
 export function archivePhase(projectDir: string, opts: { phase: string; summary: string; acceptedTasks?: string[]; keepConstraints?: string[] }): ArchiveResult { const progressFile = path.join(projectDir, 'PROGRESS.md'), planFile = path.join(projectDir, 'plan.md');
@@ -98,16 +132,24 @@ export function archivePhase(projectDir: string, opts: { phase: string; summary:
   const archiveRel = `docs/archive/phase-${n}.md`, doneTasks = (plan?.tasks ?? []).filter((t) => t.checked);
   const body = [`## 阶段：${opts.phase}`, '', `- 摘要：${opts.summary}`, '', '### 已验收任务',
     ...(doneTasks.length ? doneTasks.map((t) => `- ${t.id} ${t.text ?? ''}（证据：${t.meta.evidence ?? '未记录'}）`) : ['- 无']), '', '### 验证证据',
-    ...(doc.evidence.length ? doc.evidence.map((e) => renderEvidenceLine({ ...e, stale: false })) : ['- 无']), '', '### 旧约束（已审视）',
-    ...(doc.constraints.length ? doc.constraints.map((c) => `- ${c}`) : ['- 无'])].join('\n');
-  const accepted = new Set(opts.acceptedTasks ?? doneTasks.map((t) => t.id));
-  const nextDoc: ProgressDoc = { handoff: doc.handoff, active: doc.active.filter((a) => !accepted.has(a.id)), evidence: [], constraints: (opts.keepConstraints ?? doc.constraints).slice(-PROGRESS_LIMITS.constraints), archive: [...doc.archive, `${archiveRel}：${opts.summary}`].slice(-5), raw: doc.raw };
-  const written = writeProgressDoc(projectDir, nextDoc);
+    ...(doc.evidence.length ? doc.evidence.map((e) => renderEvidenceLine(e)) : ['- 无']), '', '### 旧约束（已审视）',
+    ...(doc.constraints.length ? doc.constraints.map((c) => `- ${c}`) : ['- 无']),
+    '', '### 复核后保留的约束', ...((opts.keepConstraints ?? doc.constraints).map((c) => `- ${c}`)),
+    '', '### 归档前的活跃状态', ...doc.active.map((item) => `- ${item.id} · ${item.status} · ${item.owner} · ${item.detail}`)].join('\n');
+  const accepted = new Set(doneTasks.map((t) => t.id));
+  const oldErrors = validateProgress(doc, plan ? new Set(plan.tasks.map((t) => t.id)) : undefined)
+    .filter((error) => !error.includes('活跃项超过') && !error.includes('约束超过') && !error.includes('归档索引超过'));
+  if (oldErrors.length) return { ok: false, errors: oldErrors };
+  const remaining = doc.active.filter((a) => !accepted.has(a.id));
+  const nextDoc: ProgressDoc = { handoff: doc.handoff, active: opts.acceptedTasks ? remaining.slice(-PROGRESS_LIMITS.active + 1) : remaining, evidence: [], constraints: (opts.keepConstraints ?? doc.constraints).slice(-PROGRESS_LIMITS.constraints), archive: [...doc.archive, `${archiveRel}：${opts.summary}`].slice(-5), raw: doc.raw };
+  const written = writeProgressDoc(projectDir, nextDoc, { dryRun: true });
   if (!written.ok) return { ok: false, errors: written.errors, progressLines: written.lines };
-  writeTextAtomic(path.join(projectDir, archiveRel), archiveTemplate(opts.phase, body));
-  const text = written.text!;
-  if (plan && plan.tasks.some((t) => t.checked)) { const lines = plan.raw.split('\n').filter((l) => !/^\s*-\s*\[[xX]\]\s+T-\d+/.test(l));
-    const idx = lines.findIndex((l) => /^##\s/.test(l));
+  const changes = { [archiveRel]: archiveTemplate(opts.phase, body), 'PROGRESS.md': written.text! };
+  if (plan && doneTasks.length) {
+    const lines = plan.raw.split('\n'), idx = lines.findIndex((l) => /^##\s/.test(l));
     lines.splice(idx < 0 ? lines.length : idx, 0, `- 阶段「${opts.phase}」已归档：${opts.summary}（\`${archiveRel}\`）`);
-    writeTextAtomic(planFile, lines.join('\n')); }
-  return { ok: true, archivePath: path.join(projectDir, archiveRel), errors: [], progressLines: text.split('\n').length - 1 }; }
+    Object.assign(changes, { 'plan.md': lines.join('\n') });
+  }
+  publishDocuments(projectDir, changes);
+  return { ok: true, archivePath: path.join(projectDir, archiveRel), errors: [], progressLines: written.lines };
+}

@@ -74,4 +74,14 @@ export function validatePlan(plan: PlanDoc): string[] { const errors: string[] =
   for (const t of plan.tasks) { if (seen.has(t.id)) errors.push(`重复任务 ID：${t.id}`); seen.add(t.id); }
   for (const t of plan.tasks) { for (const d of t.deps) if (!seen.has(d)) errors.push(`${t.id} 依赖悬空引用：${d}`);
     if (t.checked && !t.meta.evidence) errors.push(`${t.id} 已勾选但缺少 evidence 证据指针`); }
+  const edges = new Map(plan.tasks.map((task) => [task.id, task.deps]));
+  const visiting = new Set<string>(), visited = new Set<string>();
+  function visit(id: string): void {
+    if (visiting.has(id)) { errors.push(`循环任务依赖：${id}`); return; }
+    if (visited.has(id)) return;
+    visiting.add(id);
+    for (const dependency of edges.get(id) ?? []) visit(dependency);
+    visiting.delete(id); visited.add(id);
+  }
+  for (const id of edges.keys()) visit(id);
   return errors; }

@@ -70,9 +70,8 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
       i += op === '>>' ? 2 : 1; pendingRedirect = op; continue; }
     cur += c; inToken = true; }
   if (quote) return { segments, error: `未闭合引号 ${quote}` }; flushSegment(); return { segments }; }
-const LOW_SAFE = new Set(['ls','pwd','cat','head','tail','wc','grep','egrep','fgrep','echo','printf','true','false','uname','whoami','id','stat','du','cut','uniq','jq','base64','diff','cmp','realpath','dirname','basename','printenv','sleep','test','which','type','seq']);
+const LOW_SAFE = new Set(['ls','pwd','cat','head','tail','wc','grep','egrep','fgrep','echo','printf','true','false','uname','whoami','id','stat','du','cut','jq','base64','diff','cmp','realpath','dirname','basename','printenv','sleep','test','which','type','seq']);
 const CLOUD_CMDS = new Set(['aws','gcloud','az','doctl','flyctl','fly','heroku','railway','vercel','netlify','wrangler','firebase','terraform','pulumi','kubectl','helm','docker','podman','serverless','sam','cdk','gh']);
-const PAID_HINTS = /api\.openai\.com|api\.anthropic\.com|stripe\.com|billing|replicate\.com|api\.cohere|elevenlabs|huggingface\.co\/api|paid|purchase|charge/i;
 interface CmdEval { risk: Risk; reason: string; writes: string[] }
 const maxRisk = (a: Risk, b: Risk): Risk => (a === 'high' || b === 'high' ? 'high' : a === 'medium' || b === 'medium' ? 'medium' : 'low');
 const pick = (a: CmdEval, b: CmdEval): CmdEval => (maxRisk(a.risk, b.risk) === a.risk ? a : b);
@@ -148,22 +147,37 @@ function evalUnzipList(args: string[]): boolean { let read = false, paths = 0;
     else if (paths++ >= 1) return false; }
   return read && paths <= 1; }
 const TEST_CONFIGS: Record<string, RegExp> = {
-  bun: /^(bunfig\.toml|bun\.jsonc)$/, pytest: /^(pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py)$/,
-  vitest: /^(vitest\.config\..*|vite\.config\..*|vitest\.workspace\..*)$/, jest: /^(jest\.config\..*|jest\.config\.json)$/,
+  bun: /^(bunfig\.toml|bun\.jsonc)$/,
+  pytest: /^(pyproject\.toml|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py|\.pytest\.ini|pytest\.toml)$/,
+  vitest: /^(vitest\.config\..*|vite\.config\..*|vitest\.workspace\..*|webpack\.config\..*)$/,
+  jest: /^(jest\.config\..*|babel\.config\..*|\.babelrc(\..*)?|webpack\.config\..*)$/,
 };
-function findAutoConfigs(worktree: string, re: RegExp): string[] { const found: string[] = [];
-  const walk = (dir: string, depth: number) => { if (depth > 8) return; let entries: fs.Dirent[]; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) { if (['.git', 'node_modules', '.handoff'].includes(e.name)) continue;
-      const p = path.join(dir, e.name);
-      if (!e.isDirectory() && re.test(e.name)) { found.push(path.relative(worktree, p)); continue; }
-      if (e.isDirectory() && !e.isSymbolicLink()) walk(p, depth + 1); } };
-  walk(worktree, 0); return found; }
+const PACKAGE_TEST_KEYS: Record<string, string[]> = { jest: ['jest', 'babel'], vitest: ['vitest', 'babel'] };
+function findAutoConfigs(worktree: string, re: RegExp): string[] { const found: string[] = [], stack = [worktree], visited = new Set<string>();
+  while (stack.length) { const dir = stack.pop()!; let real: string; try { real = fs.realpathSync(dir); } catch { continue; }
+    if (visited.has(real)) continue; visited.add(real);
+    let entries: fs.Dirent[]; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) { if (e.name === '.git') continue; const p = path.join(dir, e.name);
+      if (!e.isDirectory()) { if (re.test(e.name)) found.push(path.relative(worktree, p)); continue; }
+      if (!e.isSymbolicLink()) stack.push(p); } }
+  return found; }
+function findPackageTestConfig(worktree: string, keys: string[]): string | null { const stack = [worktree], visited = new Set<string>();
+  while (stack.length) { const dir = stack.pop()!; let real: string; try { real = fs.realpathSync(dir); } catch { continue; }
+    if (visited.has(real)) continue; visited.add(real);
+    let entries: fs.Dirent[]; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) { if (e.name === '.git') continue; const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (!e.isSymbolicLink()) stack.push(p); continue; }
+      if (e.name !== 'package.json') continue;
+      try { const j = JSON.parse(fs.readFileSync(p, 'utf8')); if (j && typeof j === 'object' && keys.some((k) => k in j)) return path.relative(worktree, p); } catch { /* ignore invalid */ } } }
+  return null; }
 function evalTestRunner(name: string, args: string[], ctx: GateContext): CmdEval {
   const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
-  const cfgRe = TEST_CONFIGS[name];
-  if (args.some((a) => cfgRe.test(path.basename(a)))) return high(`${name} 命令行指向自动加载配置文件（HIGH）`);
+  const cfgRe = TEST_CONFIGS[name], pkgKeys = PACKAGE_TEST_KEYS[name];
+  if (args.some((a) => cfgRe.test(path.basename(a)) || (!!pkgKeys && path.basename(a) === 'package.json'))) return high(`${name} 命令行指向自动加载配置文件（HIGH）`);
   const configs = findAutoConfigs(ctx.worktree, cfgRe);
   if (configs.length) return high(`${name} 检测到自动加载配置文件 ${configs.join(', ')}（HIGH，需审批）`);
+  const pkgConfig = pkgKeys ? findPackageTestConfig(ctx.worktree, pkgKeys) : null;
+  if (pkgConfig) return high(`${name} 检测到 ${pkgConfig} 内嵌测试配置（HIGH，需审批）`);
   let list = name === 'bun' ? args.slice(1) : args;
   if (name === 'vitest' && list[0] === 'run') list = list.slice(1);
   else if (name === 'vitest' && list.length > 0 && !list[0].startsWith('-')) return high('vitest 仅允许 run + 白名单参数');
@@ -216,7 +230,8 @@ function evalTokens(tokens: string[], ctx: GateContext): CmdEval {
   const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] }), low = (reason: string): CmdEval => ({ risk: 'low', reason, writes: [] });
   if (tokens.length === 0) return low('空命令');
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) return high('环境变量赋值前缀禁止（默认 HIGH）');
-  const name = path.basename(tokens[0].replace(/^.*\//, '')), args = tokens.slice(1), first = args[0] ?? '';
+  const name = tokens[0], args = tokens.slice(1), first = args[0] ?? '';
+  if (name.includes('/') || name.includes('\\')) return high(`命令路径禁止（仅允许裸命令名经可信 PATH 解析）：${name}`);
   if (name === 'git') return evalGit(args);
   if (name === 'tar') return evalTarList(args) ?? high('tar 默认 HIGH（仅纯只读列表 -t/--list 允许）');
   if (name === 'unzip') return evalUnzipList(args) ? low('unzip 只读列表') : high('unzip 默认 HIGH（仅纯 -t/-l 只读列表允许）');
@@ -229,9 +244,8 @@ function evalTokens(tokens: string[], ctx: GateContext): CmdEval {
     return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
   if (['pip', 'pip3'].includes(name)) { const ro = ['list', 'show', 'freeze', 'check', '--version', '-V', '--help', '-h'].includes(first);
     return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
-  if (['cp', 'mv', 'install', 'ln'].includes(name)) return evalFileOp(name, args, ctx);
+  if (['cp', 'mv'].includes(name)) return evalFileOp(name, args, ctx);
   if (['touch', 'mkdir', 'tee'].includes(name)) return evalWrites(`产生可回滚改动：${name}`, args, ctx);
-  if (['curl', 'wget', 'http'].includes(name)) return PAID_HINTS.test(args.join(' ')) ? high('疑似付费 API 调用') : { risk: 'medium', reason: '短时外部网络调用', writes: [] };
   if (CLOUD_CMDS.has(name)) return high(`部署/云资源操作：${name}`);
   if (LOW_SAFE.has(name)) return low(`只读命令 ${name}`);
   return high(`默认 HIGH：${name} 可执行代码/写文件或不在只读白名单`); }
@@ -245,8 +259,9 @@ export function evalCommand(command: string, ctx: GateContext, _depth = 0): CmdE
   return evalTokens(lex.segments[0].tokens, ctx); }
 export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision { const args = call.args ?? {}, tool = (call.tool || '').toLowerCase();
   const dec = (risk: Risk, reason: string, normalized: string, writes: string[] = []): GateDecision => ({ risk, reason, normalized, writes, segments: [] });
-  if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const command = String(args.command ?? args.cmd ?? ''), e = evalCommand(command, ctx);
-    return dec(e.risk, e.reason, command.trim(), e.writes); }
+  if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const command = String(args.command ?? args.cmd ?? '');
+    if (args.env && typeof args.env === 'object' && Object.keys(args.env).length) return dec('high', 'bash 工具禁止自定义环境变量（默认 HIGH）', command.trim());
+    const e = evalCommand(command, ctx); return dec(e.risk, e.reason, command.trim(), e.writes); }
   if (['write_file', 'edit_file', 'create_file', 'replace_in_file', 'str_replace', 'apply_patch', 'delete_file', 'write', 'edit'].includes(tool)) { const paths: string[] = [];
     for (const k of ['path', 'file_path', 'target']) if (typeof args[k] === 'string') paths.push(args[k]);
     if (typeof args.patch === 'string') for (const m of args.patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) paths.push(m[1].trim());
@@ -266,8 +281,20 @@ export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision
   if (['read_file', 'list_dir', 'glob', 'grep', 'search', 'read'].includes(tool)) return dec('low', `只读工具 ${call.tool}`, String(args.path ?? args.pattern ?? ''));
   return dec('high', `未知工具 ${call.tool}（无法判定按高危）`, JSON.stringify(args)); }
 export function approvalPrompt(req: ApprovalRequest): string { return `[闸门] ${req.taskId ?? 'Worker'} 请求执行 ${req.tool}${req.decision.normalized ? ' ' + req.decision.normalized : ''}（${req.decision.reason}），[y] 允许 / [n] 拒绝 / [d] 查看 Diff`; }
+const TRUSTED_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
+const SAFE_ENV_KEYS = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'TERM'];
+function cleanEnv(): Record<string, string> { const env: Record<string, string> = { PATH: TRUSTED_DIRS.join(':') };
+  for (const k of SAFE_ENV_KEYS) if (process.env[k] !== undefined) env[k] = process.env[k]!; return env; }
+function resolveTrustedExe(name: string): string | null { if (!name || name.includes('/') || name.includes('\\')) return null;
+  for (const d of TRUSTED_DIRS) { const p = path.join(d, name); try { const st = fs.statSync(p); if (st.isFile() && (st.mode & 0o111)) return p; } catch { /* next */ } }
+  return null; }
 export async function defaultExecutor(call: ToolCall, ctx: GateContext, timeoutMs = 60_000): Promise<ToolResult> { const args = call.args ?? {}, tool = call.tool.toLowerCase();
-  if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const proc = Bun.spawnSync(['bash', '-c', String(args.command ?? args.cmd ?? '')], { cwd: ctx.worktree, stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs, env: { ...process.env, ...(args.env ?? {}) } });
+  if (['bash', 'shell', 'terminal', 'run_command', 'execute'].includes(tool)) { const command = String(args.command ?? args.cmd ?? ''), env = cleanEnv();
+    let cmd: string[] | null = null;
+    if (!shellSyntaxRisk(command)) { const lex = lexCommand(command);
+      if (!lex.error && lex.segments.length === 1 && lex.segments[0].redirects.length === 0) { const toks = lex.segments[0].tokens, exe = toks.length ? resolveTrustedExe(toks[0]) : null; if (exe) cmd = [exe, ...toks.slice(1)]; } }
+    if (!cmd) { const bash = resolveTrustedExe('bash'); if (!bash) return { ok: false, exitCode: 127, error: '找不到可信 shell（bash）' }; cmd = [bash, '-c', command]; }
+    const proc = Bun.spawnSync(cmd, { cwd: ctx.worktree, stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs, env });
     const out = new TextDecoder().decode(proc.stdout ?? new Uint8Array()) + new TextDecoder().decode(proc.stderr ?? new Uint8Array());
     return { ok: proc.exitCode === 0, exitCode: proc.exitCode ?? 128, output: out }; }
   if (['write_file', 'create_file', 'write'].includes(tool)) { const p = path.resolve(ctx.worktree, String(args.path ?? args.file_path)); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, String(args.content ?? ''));

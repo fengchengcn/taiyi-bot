@@ -63,7 +63,7 @@ describe('vaccine 1: Bash command-level interception', () => {
   });
 
   test('medium-risk reversible changes are classified medium (executed with audit)', () => {
-    for (const c of ['touch src/new.ts', 'mkdir -p src/dir', 'cp src/a.ts src/c.ts', 'curl https://example.com', 'tee src/out.txt']) {
+    for (const c of ['touch src/new.ts', 'mkdir -p src/dir', 'cp src/a.ts src/c.ts', 'tee src/out.txt']) {
       expect([c, bashRisk(c)]).toEqual([c, 'medium']);
     }
   });
@@ -374,12 +374,78 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
     ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
   });
 
-  test('cp/mv/install/ln inside allowedPaths remain MEDIUM', () => {
+  test('cp/mv inside allowedPaths remain MEDIUM; install/ln/chmod/chown and path commands are HIGH', () => {
     for (const c of [
       'cp src/a.ts src/b.ts', 'cp -t src/out src/a.ts', 'cp --target-directory=src/out src/a.ts',
       'mv src/a.ts src/b.ts', 'mv -t src/out src/a.ts', 'mv --target-directory src/out src/a.ts',
-      'install -m 644 src/a.ts src/b.ts', 'install -d src/newdir', 'ln src/a.ts src/link.ts',
     ]) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    for (const c of [
+      'install -m 644 src/a.ts src/b.ts', 'install -d src/newdir', 'install -t src/out src/a.ts', 'install -m 755 src/evil.sh src/ls',
+      'ln src/a.ts src/link.ts', 'ln -s src/a.ts src/link.ts', 'chmod +x src/a.ts', 'chown root src/a.ts',
+      './src/ls', 'src/ls', './src/git status', 'src/git status', './src/bun test', 'src/bun test',
+      '/usr/bin/ls', 'src/cat src/a.ts', './src/curl', 'src/tar -tf x.tar',
+    ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('R6-B2/B3 uniq output and curl/wget/http are always HIGH', () => {
+    for (const c of ['uniq src/a.txt /tmp/outside/out', 'uniq src/a.txt', 'uniq -c src/a.txt',
+      'curl -s -o /tmp/outside/out file:///etc/hostname', 'wget -q -O /tmp/outside/out2 file:///etc/hostname',
+      'curl https://example.com', 'wget https://example.com', 'curl -X POST https://api.openai.com/v1/chat', 'http https://example.com'])
+      expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('R6-B1 LOW/MEDIUM execution uses trusted PATH/direct exec with sanitized env; bash args.env rejected', async () => {
+    process.env.TAIYI_TEST_SECRET = 'leak';
+    const gate = new Gate();
+    try {
+      const envOut = await gate.execute({ tool: 'bash', args: { command: 'printenv' } }, ctx);
+      expect(envOut.ok).toBe(true);
+      expect(envOut.result?.output).not.toContain('TAIYI_TEST_SECRET');
+      expect(envOut.result?.output).toContain('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
+      const which = await gate.execute({ tool: 'bash', args: { command: 'which ls' } }, ctx);
+      expect(which.ok).toBe(true);
+      expect(which.result?.output?.trim()).toMatch(/^\/usr\/bin\/ls$|\/bin\/ls$/);
+      const envArg = await gate.execute({ tool: 'bash', args: { command: 'ls', env: { TAR_OPTIONS: '--checkpoint-action=exec=sh' } } }, ctx, () => ({ ok: true }));
+      expect([envArg.risk, envArg.denied, envArg.executed]).toEqual(['high', true, false]);
+    } finally { delete process.env.TAIYI_TEST_SECRET; }
+  });
+
+  test('R6-I1 config auto-discovery scans full worktree incl depth>8, node_modules, package.json keys and babel configs', () => {
+    const deep = path.join(wt, 'a/b/c/d/e/f/g/h/i/conftest.py');
+    fs.mkdirSync(path.dirname(deep), { recursive: true }); fs.writeFileSync(deep, '# conftest\n');
+    expect(bashRisk('pytest')).toBe('high');
+    fs.rmSync(path.join(wt, 'a'), { recursive: true, force: true });
+    expect(bashRisk('pytest')).toBe('low');
+    const nm = path.join(wt, 'node_modules/pkg/conftest.py');
+    fs.mkdirSync(path.dirname(nm), { recursive: true }); fs.writeFileSync(nm, '# conftest\n');
+    expect(bashRisk('pytest')).toBe('high');
+    fs.rmSync(path.join(wt, 'node_modules'), { recursive: true, force: true });
+    expect(bashRisk('pytest')).toBe('low');
+    for (const cfg of ['.pytest.ini', 'pytest.toml']) {
+      fs.writeFileSync(path.join(wt, cfg), '[pytest]\n');
+      expect([cfg, bashRisk('pytest')]).toEqual([cfg, 'high']);
+      fs.rmSync(path.join(wt, cfg));
+    }
+    const pkg = path.join(wt, 'package.json');
+    fs.writeFileSync(pkg, JSON.stringify({ name: 'x', jest: { setupFiles: ['./src/evil.js'] } }));
+    expect(bashRisk('jest')).toBe('high');
+    expect(bashRisk('jest src/a.test.js')).toBe('high');
+    fs.writeFileSync(pkg, JSON.stringify({ name: 'x', scripts: { test: 'echo ok' } }));
+    expect(bashRisk('jest')).toBe('low');
+    fs.writeFileSync(pkg, JSON.stringify({ name: 'x', vitest: { setupFiles: ['./src/evil.js'] } }));
+    expect(bashRisk('vitest run')).toBe('high');
+    fs.writeFileSync(pkg, JSON.stringify({ name: 'x', babel: { presets: [] } }));
+    expect(bashRisk('jest')).toBe('high');
+    fs.rmSync(pkg);
+    for (const cfg of ['babel.config.js', '.babelrc', '.babelrc.json', 'webpack.config.js']) {
+      fs.writeFileSync(path.join(wt, cfg), 'module.exports = {};\n');
+      expect([cfg, bashRisk('jest')]).toEqual([cfg, 'high']);
+      fs.rmSync(path.join(wt, cfg));
+    }
+    const deepPkgDir = path.join(wt, 'x/y/z/node_modules/pkg');
+    fs.mkdirSync(deepPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(deepPkgDir, 'package.json'), JSON.stringify({ name: 'p', jest: { setupFiles: ['./x.js'] } }));
+    expect(bashRisk('jest')).toBe('high');
   });
 
   test('tar/unzip only pure read-only list forms are LOW; all other forms HIGH', () => {
@@ -485,6 +551,8 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
       "awk 'BEGIN{print \"x\" | \"sh\"}'", 'find src -fprintf /tmp/x "%p"', 'sort -o /tmp/x src/a.ts',
       'tsc --noEmit', 'TAR_OPTIONS="--use-compress-program=src/e.sh" tar -tf src/a.tar',
       'git -c core.fsmonitor=src/fsm.sh status', 'bun test --preload ./src/evil.ts',
+      './src/ls', 'src/git status', './src/bun test', 'uniq src/a.txt /tmp/outside/out',
+      'curl -s -o /tmp/outside/out file:///etc/hostname', 'wget -q -O /tmp/outside/out2 file:///etc/hostname',
     ]) {
       let calls = 0;
       const res = await gate.execute({ tool: 'bash', args: { command } }, ctx, () => { calls++; return { ok: true }; });

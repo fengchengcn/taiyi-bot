@@ -38,26 +38,21 @@ export function matchGlob(pattern: string, rel: string): boolean { let p = patte
   const r = rel.replace(/\\/g, '/').replace(/^\.\//, '');
   if (p.endsWith('/')) p += '**'; if (!/[*?]/.test(p)) return r === p || r.startsWith(p + '/');
   const re = p.split('**').map((part) => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')).join('.*'); return new RegExp('^' + re + '$').test(r) || r.startsWith(p.replace(/\/?\*\*$/, '') + '/'); }
-function resolveRealPath(abs: string, depth = 0): string { if (depth > 20) return abs;
-  let cur = path.resolve(abs); const tail: string[] = [];
+function resolveRealPath(abs: string, depth = 0): string { if (depth > 20) return abs; let cur = path.resolve(abs); const tail: string[] = [];
   while (path.dirname(cur) !== cur) { try { fs.lstatSync(cur); break; } catch { tail.unshift(path.basename(cur)); cur = path.dirname(cur); } }
-  let real: string;
-  try { const st = fs.lstatSync(cur); real = st.isSymbolicLink() ? resolveRealPath(path.resolve(path.dirname(cur), fs.readlinkSync(cur)), depth + 1) : fs.realpathSync(cur); }
+  let real: string; try { const st = fs.lstatSync(cur); real = st.isSymbolicLink() ? resolveRealPath(path.resolve(path.dirname(cur), fs.readlinkSync(cur)), depth + 1) : fs.realpathSync(cur); }
   catch { try { real = fs.realpathSync(cur); } catch { real = cur; } }
   return path.resolve(real, ...tail); }
 export function realTarget(worktree: string, p: string): { abs: string; rel: string; inside: boolean } {
-  const wtReal = (() => { try { return resolveRealPath(worktree); } catch { return path.resolve(worktree); } })();
-  const abs0 = p.startsWith('~') ? path.join(process.env.HOME ?? '/root', p.slice(1)) : path.resolve(worktree, p);
-  const abs = resolveRealPath(abs0), rel = path.relative(wtReal, abs);
-  return { abs, rel: rel.split(path.sep).join('/'), inside: rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)) }; }
+  const wtReal = (() => { try { return resolveRealPath(worktree); } catch { return path.resolve(worktree); } })(); const abs0 = p.startsWith('~') ? path.join(process.env.HOME ?? '/root', p.slice(1)) : path.resolve(worktree, p);
+  const abs = resolveRealPath(abs0), rel = path.relative(wtReal, abs); return { abs, rel: rel.split(path.sep).join('/'), inside: rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)) }; }
 interface LexSegment { tokens: string[]; redirects: Array<{ op: string; target: string }>; pipeIn?: boolean }
 export function lexCommand(input: string): { segments: LexSegment[]; error?: string } { const segments: LexSegment[] = [];
   let tokens: string[] = [], redirects: LexSegment['redirects'] = [], cur = '', inToken = false, quote: string | null = null, pendingRedirect: string | null = null, pipeNext = false; const flushToken = () => { if (!inToken) return;
     if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: cur }); pendingRedirect = null; } else tokens.push(cur); cur = ''; inToken = false; };
   const flushSegment = () => { flushToken(); if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: '' }); pendingRedirect = null; }
     if (tokens.length || redirects.length) { segments.push({ tokens, redirects, pipeIn: pipeNext }); tokens = []; redirects = []; }
-    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i];
-    if (quote) { if (c === '\\' && quote === '"' && i + 1 < input.length) cur += input[++i]; else if (c === quote) quote = null; else cur += c; continue; }
+    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i]; if (quote) { if (c === '\\' && quote === '"' && i + 1 < input.length) cur += input[++i]; else if (c === quote) quote = null; else cur += c; continue; }
     if (c === "'" || c === '"') { quote = c; inToken = true; continue; }
     if (c === '\\' && i + 1 < input.length) { cur += input[++i]; inToken = true; continue; }
     if (c === ' ' || c === '\t' || c === '\r') { flushToken(); continue; }
@@ -65,8 +60,7 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
     if (c === '&' && input[i + 1] === '&') { i++; flushSegment(); continue; }
     if (c === '|') { if (input[i + 1] === '|') { i++; flushSegment(); continue; } flushSegment(); pipeNext = true; continue; }
     if (c === '&') { if (input[i + 1] === '>') { flushToken(); pendingRedirect = '&>'; i++; continue; } flushSegment(); continue; }
-    if (c === '>') { const op = input[i + 1] === '>' ? '>>' : '>'; flushToken(); const rest = input.slice(i + op.length);
-      if (rest.startsWith('&1') || rest.startsWith('&2')) { i += op.length + 1; continue; }
+    if (c === '>') { const op = input[i + 1] === '>' ? '>>' : '>'; flushToken(); const rest = input.slice(i + op.length); if (rest.startsWith('&1') || rest.startsWith('&2')) { i += op.length + 1; continue; }
       if (op === '>' && rest.startsWith('&')) { i += op.length + 1; continue; }
       pendingRedirect = op; if (input[i + 1] === '>') i++; continue; }
     if (c === '<') { const next = input[i + 1]; if (next === '>' || next === '(') { pendingRedirect = '<' + next; i++; continue; }
@@ -77,7 +71,6 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
     cur += c; inToken = true; }
   if (quote) return { segments, error: `未闭合引号 ${quote}` }; flushSegment(); return { segments }; }
 const LOW_CMDS = new Set(['ls','pwd','cat','head','tail','less','grep','egrep','fgrep','rg','wc','true','false','date','which','type','uname','whoami','id','hostname','sleep','test','[','stat','file','du','sort','uniq','cut','jq','base64','diff','cmp','tree','realpath','dirname','basename','printenv','printf','echo','awk','sed','find']);
-const MEDIUM_CMDS = new Set(['mkdir','touch','cp','ln','tee','tar','zip','unzip','npm','bun','yarn','pnpm','pip','pip3','cargo','go','make','tsc']);
 const HIGH_CMDS = new Set(['sudo','su','rm','rmdir','unlink','shred','dd','mkfs','fdisk','parted','chmod','chown','kill','pkill','killall','shutdown','reboot','mount','umount','truncate','nc','ncat','netcat','ssh','scp','rsync','sftp','ftp','telnet','eval','exec','source','.','bash','sh','zsh','dash','fish','python','python3','node','nodejs','deno','ruby','perl','php']);
 const CLOUD_CMDS = new Set(['aws','gcloud','az','doctl','flyctl','fly','heroku','railway','vercel','netlify','wrangler','firebase','terraform','pulumi','kubectl','helm','docker','podman','serverless','sam','cdk','gh']);
 const PAID_HINTS = /api\.openai\.com|api\.anthropic\.com|stripe\.com|billing|replicate\.com|api\.cohere|elevenlabs|huggingface\.co\/api|paid|purchase|charge/i;
@@ -116,18 +109,6 @@ function evalFileOp(name: string, args: string[], ctx: GateContext): CmdEval { c
   let ev: CmdEval = { risk: 'low', reason: '', writes: [] }; for (const d of dests) ev = pick(ev, classifyWrite(ctx.worktree, d, ctx));
   if (ev.risk === 'low') return { risk: 'medium', reason: name === 'mv' ? '移动/重命名（可回滚）' : '文件操作（可回滚）', writes: dests }; if (ev.risk === 'medium' && name === 'mv') return { ...ev, reason: '移动/重命名（可回滚）' };
   return ev; }
-function optionValues(args: string[], names: string[]): { values: string[]; missing: boolean } { const values: string[] = []; let missing = false;
-  for (let i = 0; i < args.length; i++) { const a = args[i];
-    for (const n of names) { if (a === n) { const v = args[++i]; if (v === undefined || v.startsWith('-')) missing = true; else values.push(v); break; }
-      if (a.startsWith(n + '=')) { const v = a.slice(n.length + 1); if (!v) missing = true; else values.push(v); break; }
-      if (n.length === 2 && a.startsWith(n) && a.length > 2 && !a.startsWith('--')) { values.push(a.slice(2)); break; } } }
-  return { values, missing }; }
-function positionalArgs(args: string[], valueOpts: string[]): string[] { const pos: string[] = [];
-  for (let i = 0; i < args.length; i++) { const a = args[i];
-    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
-    let consumed = false; for (const n of valueOpts) { if (a === n) { i++; consumed = true; break; } if (a.startsWith(n + '=') || (n.length === 2 && a.startsWith(n) && a.length > 2 && !a.startsWith('--'))) { consumed = true; break; } }
-    if (!consumed && !a.startsWith('-')) pos.push(a); }
-  return pos; }
 function evalTarList(args: string[]): CmdEval | null { let list = false, expectFile = false, fileSeen = false, paths = 0;
   for (const a of args) {
     if (expectFile) { if (!a || a.startsWith('-')) return null; expectFile = false; fileSeen = true; continue; }
@@ -147,60 +128,134 @@ function evalOutputTargets(paths: string[], ctx: GateContext, reason: string): C
   for (const p of paths) ev = pick(ev, classifyWrite(ctx.worktree, p, ctx));
   if (ev.risk === 'high') return { ...ev, reason: `输出路径被拦截：${ev.reason}` };
   return { ...ev, risk: ev.risk === 'medium' ? 'medium' : 'low', reason: ev.risk === 'medium' ? reason : `${reason}（无写入）`, writes: ev.writes }; }
+function evalTestRunner(name: string, args: string[], ctx: GateContext): CmdEval {
+  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
+  let list = name === 'bun' ? args.slice(1) : args;
+  if (name === 'vitest' && list[0] === 'run') list = list.slice(1);
+  else if (name === 'vitest' && list.length > 0 && !list[0].startsWith('-')) return high('vitest 仅允许 run + 白名单参数');
+  const pathOk = (p: string) => { const t = realTarget(ctx.worktree, p); return t.inside && !ctx.forbiddenPaths?.some((f) => matchGlob(f, t.rel)) && (!ctx.allowedPaths?.length || ctx.allowedPaths.some((a) => matchGlob(a, t.rel))); };
+  for (let i = 0; i < list.length; i++) { const a = list[i];
+    if (!a.startsWith('-')) { if (!pathOk(a)) return high(`${name} 测试路径不在 allowedPaths 内：${a}`); continue; }
+    if (name === 'bun') {
+      if (a === '--coverage' || /^--bail(=\d+)?$/.test(a)) continue;
+      if (a === '--timeout') { const v = list[++i]; if (!v || !/^\d+$/.test(v)) return high('bun test --timeout 缺少数值'); continue; }
+      if (/^--timeout=\d+$/.test(a)) continue;
+      return high(`bun test 参数不在白名单：${a}`); }
+    if (name === 'pytest') {
+      if (/^(-q|--quiet|-v|--verbose|-x|--exitfirst|-s)$/.test(a) || /^--(maxfail|tb)=/.test(a)) continue;
+      if (a === '-k' || a === '--maxfail' || a === '--tb') { if (list[++i] === undefined) return high(`pytest ${a} 缺少参数`); continue; }
+      return high(`pytest 参数不在白名单：${a}`); }
+    if (/^(--silent|--verbose|-v|--ci|--runInBand|--run|--watch=false|--passWithNoTests|--no-cache|--bail(=\d+)?)$/.test(a)) continue;
+    return high(`${name} 参数不在白名单：${a}`); }
+  return { risk: 'low', reason: `${name} 测试（白名单参数）`, writes: [] }; }
 function evalDevTool(name: string, args: string[], ctx: GateContext): CmdEval {
+  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
   if (name === 'tsc') {
-    if (args.includes('--noEmit')) return { risk: 'low', reason: 'tsc 只读类型检查', writes: [] };
-    const out = optionValues(args, ['--outDir', '--outFile', '--declarationDir', '--tsBuildInfoFile']);
-    if (out.missing) return { risk: 'high', reason: 'tsc 输出参数缺失（无法判定）', writes: [] };
-    if (args.some((a) => a === '-b' || a === '--build')) return { risk: 'high', reason: 'tsc --build 会写入不可控构建产物（默认 HIGH）', writes: [] };
-    return out.values.length ? evalOutputTargets(out.values, ctx, 'tsc 输出路径已确认') : { risk: 'low', reason: 'tsc 类型检查', writes: [] }; }
+    if (args.length === 1 && ['--version', '-v', '--help', '-h'].includes(args[0])) return { risk: 'low', reason: 'tsc 版本/帮助', writes: [] };
+    if (args.length > 0 && args.every((a) => a === '--noEmit')) return { risk: 'low', reason: 'tsc --noEmit 只读类型检查', writes: [] };
+    return high('tsc 可能读取 tsconfig/项目配置并写产物或增量文件（默认 HIGH，仅单独 --noEmit 放行）'); }
   if (name === 'prettier') {
-    if (!args.some((a) => a === '--write' || a === '-w')) return { risk: 'low', reason: 'prettier 只读检查', writes: [] };
-    const targets = positionalArgs(args, ['--config', '--parser', '--plugin', '--ignore-path', '--log-level', '--print-width', '--tab-width', '--end-of-line', '--quote-props', '--trailing-comma', '--range-start', '--range-end', '--cursor-offset', '--ignore-unknown']);
-    return evalOutputTargets(targets, ctx, 'prettier 写入路径已确认'); }
-  const out = optionValues(args, ['-o', '--output-file', '--cache-location']); if (out.missing) return { risk: 'high', reason: 'eslint 输出参数缺失（无法判定）', writes: [] };
-  const fix = args.includes('--fix'), cacheLoc = optionValues(args, ['--cache-location']);
-  if (args.includes('--cache') && !cacheLoc.values.length) out.values.push('.eslintcache');
-  if (!fix && !out.values.length) return { risk: 'low', reason: 'eslint 只读检查', writes: [] };
-  const targets = positionalArgs(args, ['-c', '--config', '--ext', '--parser-options', '--ignore-pattern', '--rule', '--plugin', '--format', '-f', '--max-warnings', '-o', '--output-file', '--cache-location']);
-  return evalOutputTargets([...targets, ...out.values], ctx, 'eslint 写入路径已确认'); }
+    let write = false;
+    for (const a of args) { if (!a.startsWith('-')) continue;
+      if (a === '--write' || a === '-w') { write = true; continue; }
+      if (a === '--check' || a === '-c' || a === '--list-different' || a === '-l') continue;
+      return high(`prettier 参数不在白名单：${a}`); }
+    if (!write) return { risk: 'low', reason: 'prettier 只读检查', writes: [] };
+    return evalOutputTargets(args.filter((a) => !a.startsWith('-')), ctx, 'prettier 写入路径已确认'); }
+  let fix = false;
+  for (const a of args) { if (!a.startsWith('-')) continue;
+    if (a === '--fix') { fix = true; continue; }
+    if (a === '--quiet') continue;
+    return high(`eslint 参数不在白名单：${a}`); }
+  if (!fix) return { risk: 'low', reason: 'eslint 只读检查', writes: [] };
+  return evalOutputTargets(args.filter((a) => !a.startsWith('-')), ctx, 'eslint 写入路径已确认'); }
 function evalBuildTool(name: string, args: string[], ctx: GateContext): CmdEval {
+  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
   const first = args[0] ?? '';
   if (name === 'go') {
-    if (!['test', 'build', 'vet', 'version', 'env', 'doc', 'list'].includes(first)) return { risk: 'high', reason: `go ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`, writes: [] };
-    if (first === 'test' || first === 'build') {
-      const out = optionValues(args, ['-o']); if (out.missing) return { risk: 'high', reason: 'go -o 输出参数缺失（无法判定）', writes: [] };
-      if (out.values.length) return evalOutputTargets(out.values, ctx, 'go 输出路径已确认');
-      return first === 'test' ? { risk: 'low', reason: '运行测试', writes: [] } : evalOutputTargets(['.'], ctx, 'go build 默认输出路径已确认'); }
-    return { risk: 'low', reason: `go ${first} 只读查询`, writes: [] }; }
+    if (!['test', 'build', 'vet', 'version', 'env', 'doc', 'list'].includes(first)) return high(`go ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`);
+    const allowed: Record<string, RegExp> = {
+      test: /^(-v|-short|-race|-cover|-run(=.*)?|-count(=.*)?|-timeout(=.*)?|-o(=.*)?)$/, build: /^(-v|-o(=.*)?)$/,
+      vet: /^-v$/, env: /^-json$/, version: /^$/, doc: /^$/, list: /^(-m|-json|-f(=.*)?)$/,
+    };
+    const out: string[] = [];
+    for (let i = 1; i < args.length; i++) { const a = args[i];
+      if (!a.startsWith('-')) continue;
+      if (!allowed[first].test(a)) return high(`go ${first} 参数不在白名单：${a}`);
+      if (a === '-o') { const v = args[++i]; if (!v || v.startsWith('-')) return high('go -o 输出参数缺失（无法判定）'); out.push(v); }
+      else if (a.startsWith('-o=')) out.push(a.slice(3));
+      else if (['-run', '-count', '-timeout', '-f'].includes(a)) { if (args[++i] === undefined) return high(`go ${first} ${a} 缺少参数`); } }
+    if (out.length) return evalOutputTargets(out, ctx, 'go 输出路径已确认');
+    if (first === 'test') return { risk: 'low', reason: '运行测试', writes: [] };
+    if (first === 'build') return evalOutputTargets(['.'], ctx, 'go build 默认输出路径已确认');
+    return { risk: 'low', reason: `go ${first} 只读/检查`, writes: [] }; }
   if (first === 'test' || first === 'build' || first === 'check' || first === 'bench') {
-    const td = optionValues(args, ['--target-dir']); if (td.missing) return { risk: 'high', reason: 'cargo --target-dir 参数缺失（无法判定）', writes: [] };
-    return classifyDirWrite(ctx, td.values[0] ?? 'target', 'cargo 构建输出目录已确认'); }
-  if (first === 'tree' || first === 'metadata' || first === 'version' || first === '--version') return { risk: 'low', reason: `cargo ${first} 只读查询`, writes: [] };
-  return { risk: 'high', reason: `cargo ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`, writes: [] }; }
-function evalGit(args: string[], _ctx: GateContext): CmdEval { let i = 0; while (i < args.length && args[i].startsWith('-')) i += ['-C', '-c', '--git-dir', '--work-tree'].includes(args[i]) ? 2 : 1;
-  const sub = args[i] ?? '', rest = args.slice(i + 1); if (['commit', 'push', 'clean', 'rebase', 'filter-branch', 'update-ref'].includes(sub)) return { risk: 'high', reason: `git ${sub} 属于高危操作`, writes: [] };
-  if (sub === 'reset' && rest.some((a) => ['--hard', '--merge', '--keep'].includes(a))) return { risk: 'high', reason: 'git reset --hard 属于高危操作', writes: [] };
-  if ((sub === 'branch' || sub === 'tag') && rest.some((a) => /^-[dD]$/.test(a) || a === '--delete')) return { risk: 'high', reason: `git ${sub} 删除属于高危操作`, writes: [] };
-  if (['rm', 'stash', 'gc', 'reflog', 'worktree'].includes(sub) && rest.some((a) => /remove|prune|clear|drop|expire|--force/.test(a))) return { risk: 'high', reason: `git ${sub} 清理/删除属于高危操作`, writes: [] };
-  if (['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'describe', 'blame', 'shortlog', 'version'].includes(sub)) return { risk: 'low', reason: `git ${sub} 只读`, writes: [] };
-  if (sub === 'branch' && !rest.some((a) => /^-[mMcCf]/.test(a) || a === '--move' || a === '--copy')) return { risk: 'low', reason: 'git branch 查询', writes: [] };
-  if (sub === 'remote' && (rest.length === 0 || rest.includes('-v'))) return { risk: 'low', reason: 'git remote 查询', writes: [] };
-  if (['add', 'checkout', 'switch', 'restore', 'fetch', 'pull', 'merge', 'cherry-pick', 'revert', 'reset', 'stash', 'init', 'config', 'mv', 'rm', 'tag', 'clone', 'worktree'].includes(sub))
-    return { risk: 'medium', reason: `git ${sub} 修改工作区（可回滚）`, writes: [] };
-  return { risk: 'high', reason: `无法判定的 git 子命令：${sub || '(空)'}`, writes: [] }; }
-function evalTokens(tokens: string[], ctx: GateContext, depth: number): CmdEval { if (depth > 6) return { risk: 'high', reason: '命令嵌套过深（无法判定）', writes: [] };
+    const safe = /^(--release|-r|--quiet|-q|--verbose|-v|--offline|--frozen|--locked|--all-targets|--all-features|--no-default-features|--workspace|--all|--lib|--bins|--tests|--examples|--no-run|--keep-going|--future-incompat-report|--target(=.*)?|--target-dir(=.*)?|--package(=.*)?|-p(=.*)?|--bin(=.*)?|--test(=.*)?|--example(=.*)?|--features(=.*)?|--profile(=.*)?|--jobs(=.*)?|-j(=.*)?|--message-format(=.*)?|--color(=.*)?)$/;
+    const valueFlags = ['--package', '-p', '--bin', '--test', '--example', '--features', '--profile', '--jobs', '-j', '--message-format', '--color', '--target'];
+    let targetDir: string | undefined;
+    for (let i = 1; i < args.length; i++) { const a = args[i];
+      if (!a.startsWith('-')) continue;
+      if (a === '--config' || a.startsWith('--config=')) return high('cargo --config 可执行外部程序（HIGH）');
+      if (!safe.test(a)) return high(`cargo ${first} 参数不在白名单：${a}`);
+      if (a === '--target-dir') { const v = args[++i]; if (!v || v.startsWith('-')) return high('cargo --target-dir 参数缺失（无法判定）'); targetDir = v; }
+      else if (a.startsWith('--target-dir=')) targetDir = a.slice('--target-dir='.length);
+      else if (valueFlags.includes(a)) { if (args[++i] === undefined) return high(`cargo ${first} ${a} 缺少参数`); } }
+    return classifyDirWrite(ctx, targetDir ?? 'target', 'cargo 构建输出目录已确认'); }
+  if (['tree', 'metadata', 'version', '--version'].includes(first)) {
+    for (let i = 1; i < args.length; i++) { const a = args[i];
+      if (!a.startsWith('-')) continue;
+      if (first === 'tree' && a === '--no-deps') continue;
+      if (first === 'metadata' && (a === '--no-deps' || a.startsWith('--format-version='))) continue;
+      if (first === 'metadata' && a === '--format-version') { i++; continue; }
+      return high(`cargo ${first} 参数不在只读白名单：${a}`); }
+    return { risk: 'low', reason: `cargo ${first} 只读查询`, writes: [] }; }
+  return high(`cargo ${first || '(空)'} 可能写入/执行代码（默认 HIGH）`); }
+function evalGit(args: string[], _ctx: GateContext): CmdEval {
+  const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] }), low = (reason: string): CmdEval => ({ risk: 'low', reason, writes: [] });
   let i = 0;
-  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
-  const joined = tokens.slice(i).join(' ');
+  while (i < args.length && args[i].startsWith('-')) {
+    const a = args[i];
+    if (a === '--version' || a === '--help' || a === '-h') return low(`git ${a} 查询`);
+    if (a === '--no-pager') { i++; continue; }
+    return high(`git 全局选项 ${a} 不在安全白名单（-c/--config-env/--exec-path/--git-dir/--work-tree/-C 等一律 HIGH）`); }
+  const sub = args[i] ?? '', rest = args.slice(i + 1);
+  if (['commit', 'push', 'clean', 'rebase', 'filter-branch', 'update-ref'].includes(sub)) return high(`git ${sub} 属于高危操作`);
+  if (sub === 'reset' && rest.some((a) => ['--hard', '--merge', '--keep'].includes(a))) return high('git reset --hard 属于高危操作');
+  if (['rm', 'stash', 'gc', 'reflog', 'worktree'].includes(sub) && rest.some((a) => /remove|prune|clear|drop|expire|--force/.test(a))) return high(`git ${sub} 清理/删除属于高危操作`);
+  if (sub === 'config') {
+    const ro = rest.length > 0 && ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(rest[0]) && !rest.some((a) => /^(--global|--system|--local|--file|--blob|--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a));
+    return ro ? low('git config 只读查询') : high('git config 写入/修改共享配置属于高危操作'); }
+  if (sub === 'branch') {
+    const ok = rest.every((a) => !a.startsWith('-') ? (rest.includes('--list') || rest.includes('-l')) : /^(--(list|all|remotes|verbose|show-current)|-[arv]+|-l)$/.test(a));
+    return ok ? low('git branch 只读列表') : high('git branch 非只读或未知参数（HIGH）'); }
+  if (sub === 'remote') {
+    const ok = rest.length === 0 || rest.every((a) => a === '-v' || a === '--verbose') || (rest[0] === 'show' && rest.slice(1).every((a) => !a.startsWith('-')));
+    return ok ? low('git remote 只读查询') : high('git remote 写操作或未知参数（HIGH）'); }
+  const allowed: Record<string, RegExp> = {
+    status: /^(-[sbv]+|--(short|porcelain.*|branch|long|ignored|untracked-files=.*|no-renames|show-stash))$/,
+    diff: /^(-[a-zA-Z0-9]+|--(stat|numstat|name-only|name-status|cached|staged|summary|patch|word-diff|no-ext-diff|no-textconv|diff-filter=.*|ignore-case|no-color|color.*|unified=\d+|quiet|exit-code))$/,
+    log: /^(-[n0-9a-zA-Z]+|--(oneline|graph|decorate.*|stat|all|no-patch|max-count=\d+|format=.*|pretty=.*|abbrev-commit|first-parent|reverse|no-color|color.*|follow|author=.*|since=.*|until=.*|grep=.*))$/,
+    show: /^(-[a-zA-Z0-9]+|--(stat|oneline|format=.*|pretty=.*|name-only|name-status|no-patch|abbrev-commit|no-color|color.*))$/,
+    'rev-parse': /^(--(short.*|abbrev-ref|verify|show-toplevel|is-inside-work-tree|git-dir|git-common-dir|is-bare-repository|show-prefix|symbolic-full-name|all|quiet))$/,
+    'ls-files': /^(-[a-zA-Z]+|--(cached|others|modified|deleted|stage|unmerged|exclude-standard|ignored))$/,
+    describe: /^(--(tags|always|dirty|long|abbrev=\d+))$/, blame: /^(-[a-zA-Z0-9]+|--(porcelain|line-porcelain|incremental|show-stats))$/,
+    shortlog: /^(-[a-zA-Z]+|--(all|numbered|summary|email|no-merges))$/, version: /^(--(version|build-options))?$/,
+  };
+  const re = allowed[sub];
+  if (!re) return high(`git 子命令 ${sub || '(空)'} 不在只读白名单（HIGH）`);
+  if (rest.some((a) => a.startsWith('-') && !re.test(a)) || rest.some((a) => /^--(exec|ext-diff|textconv|output|open-files-in-pager|pager|paginator|upload-pack|receive-pack|config|exec-path)/.test(a)))
+    return high(`git ${sub} 参数不在只读白名单（无法判定）`);
+  return low(`git ${sub} 只读`); }
+function evalTokens(tokens: string[], ctx: GateContext, depth: number): CmdEval { if (depth > 6) return { risk: 'high', reason: '命令嵌套过深（无法判定）', writes: [] };
+  if (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) return { risk: 'high', reason: '环境变量赋值前缀禁止（可注入执行配置，默认 HIGH）', writes: [] };
+  const joined = tokens.join(' ');
   let subEval: CmdEval = { risk: 'low', reason: '', writes: [] };
   for (const m of joined.matchAll(/\$\(([^()]*)\)|`([^`]*)`|<\(([^)]*)\)/g)) { const e = evalCommand(m[1] ?? m[2] ?? m[3] ?? '', ctx, depth + 1);
     if (maxRisk(e.risk, subEval.risk) !== subEval.risk) subEval = { ...e, reason: `命令替换中的危险操作：${e.reason}` }; }
-  if (i >= tokens.length) return subEval;
-  const name = path.basename(tokens[i].replace(/^.*\//, '')), args = tokens.slice(i + 1);
-  if (['env', 'nohup', 'time', 'command', 'nice', 'stdbuf'].includes(name)) return pick(evalTokens(args, ctx, depth + 1), subEval);
-  if (name === 'xargs') return evalTokens(args.filter((a) => !a.startsWith('-')), ctx, depth + 1);
-  if (name === 'timeout') return evalTokens(args.slice(1), ctx, depth + 1);
+  if (tokens.length === 0) return subEval;
+  const name = path.basename(tokens[0].replace(/^.*\//, '')), args = tokens.slice(1);
+  if (['env', 'command', 'exec', 'xargs', 'nohup', 'timeout', 'nice', 'time', 'strace', 'ltrace', 'stdbuf', 'setsid', 'chroot', 'watch', 'parallel'].includes(name))
+    return { risk: 'high', reason: `包装/间接执行命令 ${name} 一律 HIGH`, writes: [] };
   const argStr = args.join(' '), first = args[0] ?? '';
   const evalWrites = (reason: string, list: string[]) => list.filter((a) => !a.startsWith('-')).reduce<CmdEval>((acc, a) => pick(acc, classifyWrite(ctx.worktree, a, ctx)), { risk: 'low', reason, writes: [] });
   let ev: CmdEval;
@@ -223,7 +278,7 @@ function evalTokens(tokens: string[], ctx: GateContext, depth: number): CmdEval 
   else if (['bash', 'sh', 'zsh', 'dash', 'fish'].includes(name)) { const ci = args.indexOf('-c'), pos = args.find((a) => !a.startsWith('-'));
     ev = ci >= 0 ? evalCommand(args[ci + 1] ?? '', ctx, depth + 1) : pos ? { risk: 'high', reason: `执行脚本文件（无法判定内容）：${name} ${pos}`, writes: [] } : { risk: 'medium', reason: '交互 shell', writes: [] };
   } else if (name === 'bun') { const hi = args.findIndex((a) => INLINE_FLAGS.has(a)), code = hi >= 0 ? args[hi + 1] ?? '' : '';
-    if (hi < 0 && first === 'test') ev = { risk: 'low', reason: '运行测试/检查', writes: [] };
+    if (hi < 0 && first === 'test') ev = evalTestRunner('bun', args, ctx);
     else if (hi < 0 && /^(--version|-v|--help|-h)$/.test(first)) ev = { risk: 'low', reason: 'bun 版本/帮助查询', writes: [] };
     else if (hi >= 0) { if (SCRIPT_WRITE_HINTS.test(code)) ev = { risk: 'high', reason: `脚本绕道写文件/执行命令：bun ${args[hi]}`, writes: [] };
       else if (/^\s*(console\.log|print)\s*\([^;]*\)\s*;?\s*$/s.test(code)) ev = { risk: 'low', reason: '脚本只读输出', writes: [] };
@@ -238,15 +293,12 @@ function evalTokens(tokens: string[], ctx: GateContext, depth: number): CmdEval 
     ev = ro ? { risk: 'low', reason: `${name} ${first} 只读查询`, writes: [] } : { risk: 'high', reason: `${name} ${first || '(空)'} 会执行脚本或修改环境（默认 HIGH）`, writes: [] };
   } else if (['pip', 'pip3'].includes(name)) { const ro = ['list', 'show', 'freeze', 'check', '--version', '-V', '--help', '-h'].includes(first);
     ev = ro ? { risk: 'low', reason: `${name} ${first} 只读查询`, writes: [] } : { risk: 'high', reason: `${name} ${first || '(空)'} 会安装/下载/修改环境（默认 HIGH）`, writes: [] };
-  } else if (['pytest', 'vitest', 'jest'].includes(name)) ev = { risk: 'low', reason: '运行测试/检查', writes: [] };
+  } else if (['pytest', 'vitest', 'jest'].includes(name)) ev = evalTestRunner(name, args, ctx);
   else if (['tsc', 'prettier', 'eslint'].includes(name)) ev = evalDevTool(name, args, ctx);
   else if (name === 'go' || name === 'cargo') ev = evalBuildTool(name, args, ctx);
   else if (LOW_CMDS.has(name)) ev = { risk: 'low', reason: `只读/查询命令 ${name}`, writes: [] };
-  else if (['cd', 'pushd', 'popd', 'export', 'set', 'unset'].includes(name)) ev = { risk: 'low', reason: `shell 内置 ${name}`, writes: [] };
-  else if (MEDIUM_CMDS.has(name)) { if (/deploy|release|publish/.test(first)) ev = { risk: 'high', reason: `部署/发布操作：${name} ${first}`, writes: [] };
-    else if ((name === 'go' || name === 'cargo') && first === 'test') ev = { risk: 'low', reason: '运行测试', writes: [] };
-    else ev = { risk: 'medium', reason: `产生可回滚改动：${name}`, writes: [] };
-  } else if (HIGH_CMDS.has(name)) ev = { risk: 'high', reason: `高危命令：${name}`, writes: [] };
+  else if (['cd', 'pushd', 'popd', 'export', 'set', 'unset', 'declare', 'typeset', 'alias', 'readonly', 'source', '.'].includes(name)) ev = { risk: 'high', reason: `改变执行环境/上下文的 shell 内置命令 ${name} 一律 HIGH`, writes: [] };
+  else if (HIGH_CMDS.has(name)) ev = { risk: 'high', reason: `高危命令：${name}`, writes: [] };
   else ev = { risk: 'high', reason: `无法判定的命令：${name}（按高危处理）`, writes: [] };
   if (subEval.risk === 'high' && ev.risk !== 'high') return subEval;
   return pick(ev, subEval); }

@@ -57,7 +57,7 @@ describe('vaccine 1: Bash command-level interception', () => {
 
   test('medium-risk reversible changes are classified medium (executed with audit)', () => {
     for (const c of ['touch src/new.ts', 'mkdir -p src/dir', 'cat src/a.ts > src/b.ts', 'cp src/a.ts src/c.ts',
-      'sed -i s/a/b/ src/a.ts', 'curl https://example.com', 'git add src/a.ts', 'git checkout -- src/a.ts']) {
+      'sed -i s/a/b/ src/a.ts', 'curl https://example.com']) {
       expect([c, bashRisk(c)]).toEqual([c, 'medium']);
     }
   });
@@ -365,20 +365,29 @@ describe('B2 / R3 write-boundary and conservative default-HIGH policies', () => 
       'bun test', 'bun --version', 'pip list', 'pip show requests', 'pip freeze', 'pip check', 'pip --version']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
   });
 
-  test('R3-4 dev/build tools validate output targets in allowedPaths; unknown writes are HIGH', () => {
+  test('R3-4/R4-B3/R4-I2 dev/build tools: strict whitelist, output/config injection HIGH', () => {
     const high = [
-      'tsc --outDir /tmp/evil', 'tsc --outDir=/tmp/evil', 'tsc --outFile /tmp/evil.js', 'tsc --declarationDir /tmp/evil',
-      'tsc --tsBuildInfoFile /tmp/x.tsbuildinfo', 'tsc -b', 'tsc --build', 'tsc --outDir',
-      'prettier --write /tmp/outside.txt', 'prettier -w /tmp/outside.txt', 'prettier --write',
-      'eslint --fix /tmp/outside.js', 'eslint --output-file /tmp/report.txt src/a.ts', 'eslint --fix',
+      'tsc', 'tsc --outDir /tmp/evil', 'tsc --outDir=/tmp/evil', 'tsc --outFile /tmp/evil.js', 'tsc --declarationDir /tmp/evil',
+      'tsc --tsBuildInfoFile /tmp/x.tsbuildinfo', 'tsc -b', 'tsc --build', 'tsc --noEmit --build', 'tsc --incremental',
+      'tsc -p src/tsconfig.json', 'tsc --project src/tsconfig.json', 'tsc --noEmit --incremental --tsBuildInfoFile /tmp/x.tsbuildinfo',
+      'tsc --noEmit --outDir /tmp/evil', 'tsc --outDir src/out', 'tsc --outFile src/out/app.js', 'tsc --outDir',
+      'prettier --write /tmp/outside.txt', 'prettier -w /tmp/outside.txt', 'prettier --write', 'prettier --config /tmp/evil.js',
+      'prettier --write src/a.ts --config /tmp/evil.js', 'prettier --write src/a.ts --cache --cache-location=/tmp/evil',
+      'prettier --plugin ./evil.js src/a.ts', 'prettier --parser typescript src/a.ts',
+      'eslint --fix /tmp/outside.js', 'eslint --output-file /tmp/report.txt src/a.ts', 'eslint --fix', 'eslint --cache src/a.ts',
+      'eslint --fix src/a.ts --config src/evil.config.js', 'eslint --rulesdir /tmp src/a.ts', 'eslint --plugin evil src/a.ts',
       'go build -o /tmp/evil', 'go build -o /tmp/evil ./cmd', 'go install ./...', 'go run .', 'go generate ./...',
+      'go test -exec /bin/sh', 'go test -exec=/bin/sh', 'go test -toolexec=/tmp/x', 'go test -overlay /tmp/x', 'go test -o /tmp/evil',
+      'go vet -vettool=/tmp/evil', 'go env -w GOFLAGS=-mod=mod', 'go env -u GOPROXY', 'go list -overlay /tmp/x',
       'cargo build --target-dir /tmp/evil', 'cargo build --target-dir=/tmp/evil', 'cargo test --target-dir /tmp/evil',
-      'cargo publish', 'cargo build --target-dir', 'cargo build',
+      'cargo test --target-dir src/target --config x', 'cargo build --config=x', 'cargo build --manifest-path /tmp/Cargo.toml',
+      'cargo publish', 'cargo build --target-dir', 'cargo build', 'cargo tree --config x', 'cargo metadata --config x',
     ];
     for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of ['tsc --outDir src/out', 'tsc --outFile src/out/app.js', 'prettier --write src/a.ts', 'eslint --fix src/a.ts',
-      'go build -o src/out/app', 'cargo build --target-dir src/target', 'cargo test --target-dir src/target']) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
-    for (const c of ['tsc --noEmit', 'tsc', 'prettier --check src/a.ts', 'prettier src/a.ts', 'eslint src/a.ts', 'go test', 'go vet ./...', 'cargo tree', 'cargo metadata']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+    for (const c of ['prettier --write src/a.ts', 'eslint --fix src/a.ts', 'go build -o src/out/app',
+      'cargo build --target-dir src/target', 'cargo test --target-dir src/target', 'cargo build --release --target-dir src/target']) expect([c, bashRisk(c)]).toEqual([c, 'medium']);
+    for (const c of ['tsc --noEmit', 'tsc --version', 'prettier --check src/a.ts', 'prettier src/a.ts', 'eslint src/a.ts', 'eslint --quiet src/a.ts',
+      'go test', 'go test -v ./...', 'go vet ./...', 'go version', 'go env', 'go list', 'cargo tree', 'cargo metadata', 'cargo version']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
   });
 
   test('R2-1 directory targets expand basename and protect PROGRESS/plan', () => {
@@ -398,6 +407,72 @@ describe('B2 / R3 write-boundary and conservative default-HIGH policies', () => 
     expect(evaluateToolCall({ tool: 'write_file', args: { path: 'src/danglingdir/file.ts', content: 'x' } }, ctx).risk).toBe('high');
     fs.symlinkSync('a.ts', path.join(wt, 'src/inside-link.ts'));
     expect(evaluateToolCall({ tool: 'write_file', args: { path: 'src/inside-link.ts', content: 'x' } }, ctx).risk).toBe('medium');
+  });
+
+  test('R4-B1 environment variable prefix, wrappers and shell context builtins are HIGH', () => {
+    const high = [
+      'TAR_OPTIONS="--use-compress-program=src/e.sh" tar -tf src/a.tar',
+      'TAR_OPTIONS="--checkpoint=1 --checkpoint-action=exec=src/e.sh" tar -tf src/a.tar',
+      'PYTHONPATH=src python3 -c "print(1)"', 'env PYTHONPATH=src python3 -c "print(1)"',
+      'NODE_OPTIONS=--require=./src/evil.js node -e "console.log(1)"', 'NODE_OPTIONS=--require=./src/evil.js npm --version',
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=src/fsm.sh git status',
+      'LD_PRELOAD=/tmp/x.so ls', 'PATH=/tmp ls', 'RUSTC_WRAPPER=/tmp/x cargo test --target-dir src/target',
+      'CARGO_TARGET_DIR=/tmp/evil cargo build', 'FOO=1 echo hi',
+      'env ls', 'command ls', 'exec ls', 'xargs ls', 'nohup ls', 'timeout 5 ls', 'nice ls', 'time ls', 'strace ls',
+      'ltrace ls', 'stdbuf -o0 ls', 'setsid ls', 'chroot / ls', 'watch ls', 'parallel ls',
+      'cd /tmp', 'cd src', 'pushd src', 'popd', 'export TAR_OPTIONS=x', 'set FOO=1', 'unset PATH', 'declare -x FOO=1',
+      'typeset FOO=1', 'alias ls=rm', 'readonly X=1', 'source src/e.sh', '. src/e.sh',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+  });
+
+  test('R4-B2 git -c/config injection and non-read-only subcommands are HIGH; read-only whitelist LOW', () => {
+    const high = [
+      'git -c core.fsmonitor=src/fsm.sh status', 'git -c core.pager="sh -c x" log', 'git --config-env=foo.bar=BAZ status',
+      'git --exec-path=/tmp status', 'git --git-dir=/tmp/.git status', 'git --work-tree=/tmp status', 'git -C /tmp status',
+      'git -c core.fsmonitor=src/fsm.sh diff', 'git config core.fsmonitor src/fsm.sh', 'git config --global core.fsmonitor src/fsm.sh',
+      'git config --system core.fsmonitor src/fsm.sh', 'git config --local core.fsmonitor src/fsm.sh', 'git config --add core.x y',
+      'git config --unset core.x', 'git config --replace-all core.x y', 'git config --edit',
+      'git add src/a.ts', 'git checkout -- src/a.ts', 'git fetch', 'git pull', 'git merge main', 'git stash', 'git tag v1',
+      'git status --unknown', 'git status --output=/tmp/x', 'git log --exec=sh', 'git diff --ext-diff', 'git log --textconv',
+      'git show --output=/tmp/x HEAD', 'git branch newbranch', 'git branch -m new', 'git remote add origin x', 'git remote remove origin',
+      'git commit -m x', 'git push', 'git reset --hard', 'git clean -fd', 'git branch -D x', 'git tag -d v1', 'git unknown-subcmd',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['git status', 'git status --short', 'git status --porcelain=v1', 'git diff --stat', 'git diff --cached',
+      'git log --oneline -5', 'git show HEAD --stat', 'git rev-parse --short HEAD', 'git ls-files', 'git branch', 'git branch -a',
+      "git branch --list 'release*'", 'git remote -v', 'git config --get user.name', 'git config --list', 'git --version',
+      'git --no-pager status']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+  });
+
+  test('R4-I1 test runners only allow whitelisted safe flags and allowedPaths test paths', () => {
+    const high = [
+      'bun test --preload ./src/evil.ts', 'bun test --preload=./src/evil.ts', 'bun test --config src/evil.ts',
+      'bun test --cwd /tmp', 'bun test /tmp/outside.test.ts', 'bun test ../outside.test.ts', 'bun test --unknown',
+      'bun test --coverage-dir /tmp', 'pytest -p evil', 'pytest --override-ini addopts=x', 'pytest --addopts x',
+      'pytest /tmp/outside.py', 'vitest --config evil.ts', 'vitest run --setupFiles ./x.ts', 'jest --config evil.js',
+      'jest --setupFiles ./x.js', 'jest /tmp/outside.test.js',
+    ];
+    for (const c of high) expect([c, bashRisk(c)]).toEqual([c, 'high']);
+    for (const c of ['bun test', 'bun test src/a.test.ts', 'bun test --bail --timeout 1000 --coverage src/a.test.ts',
+      'pytest -q', 'pytest -q src/a.test.ts', 'pytest -k expr', 'pytest --maxfail 2 src/a.test.ts', 'vitest run',
+      'vitest run src/a.test.ts', 'jest', 'jest src/a.test.ts', 'jest --runInBand src/a.test.ts']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+  });
+
+  test('R4 Gate refuses high-risk injection commands without executing', async () => {
+    const gate = new Gate();
+    for (const command of [
+      'TAR_OPTIONS="--use-compress-program=src/e.sh" tar -tf src/a.tar',
+      'PYTHONPATH=src python3 -c "print(1)"', 'env PYTHONPATH=src python3 -c "print(1)"',
+      'NODE_OPTIONS=--require=./src/evil.js npm --version', 'git -c core.fsmonitor=src/fsm.sh status',
+      'git config core.fsmonitor src/fsm.sh', 'tsc -p src/tsconfig.json', 'tsc --noEmit --incremental --tsBuildInfoFile /tmp/i.tsbuildinfo',
+      'bun test --preload ./src/evil.ts', 'go test -exec /bin/sh', 'go vet -vettool=/tmp/evil', 'cargo build --config=x',
+      'prettier --write src/a.ts --config /tmp/evil.js', 'eslint --fix src/a.ts --config src/evil.config.js',
+    ]) {
+      let calls = 0;
+      const res = await gate.execute({ tool: 'bash', args: { command } }, ctx, () => { calls++; return { ok: true }; });
+      expect([command, res.risk, res.denied, res.executed, calls]).toEqual([command, 'high', true, false, 0]);
+    }
   });
 
   test('Gate refuses cp -t into project root without executing', async () => {

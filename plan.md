@@ -15,18 +15,26 @@
 
 | 编号 | 交付物与负责人 | 前置条件 | 验收条件与验证方法 | 未通过时 | 详细方案 |
 | --- | --- | --- | --- | --- | --- |
-| M1 | V0.1 核心闭环：T-01 脚手架、T-02 文档状态机、T-03 worktree/对账/锁、T-04 权限闸门与预算熔断、T-05 编排器/适配器/无头 CLI；Worker-1 | 规格文档与基线 | `bun test` 全绿；临时 Git 仓库内用 MockAdapter 跑通六步流程并产出合规 `PROGRESS.md` / `.handoff/runs/T-*.md`；四颗疫苗（Bash 拦截、熔断、worktree 引导同步、任务预算）各有通过的自动化测试；`src/` ≤1,500 行；代码提交并推送 | 缩小到可运行核心并记录失败证据，由 Coordinator 重排任务 | 见各任务条目与 `docs/specs/` |
-| M2 | V0.2 极简 TUI、实时 Token 统计、水位线自动归档、失败作业防重入锁；Worker-1 | M1 | TUI 可启动渲染单屏（顶部状态条/左侧任务树/右侧执行或交接视图/底部审批与输入行）；Wik 归档红线测试通过；TUI 相关测试通过 | 保留无头模式，TUI 降为最小可用视图 | `docs/specs/taiyi_bot_prd.md` §5 |
-| M3 | V0.3 多模型路由、`claude -p` / `codex` 可选 Worker 适配；Worker-1 | M1 | 配置可分别指定 Coordinator/Worker 模型；适配器单测通过（命令注入 mock，不触网） | 标记为后续迭代 | `docs/specs/taiyi_bot_architecture.md` §2.2 |
-| M4 | 独立只读核验（Worker-2）与修复闭环 | M1–M3 首次提交 | 核验者只读复核代码、测试输出与规格逐条对照，报告缺口；缺口由实现 Worker 修复后复测 | Coordinator 记录冲突与遗留风险 | 验收报告 `.handoff/verify/` |
+| M1 ✅ | V0.1 核心闭环：T-01 脚手架、T-02 文档状态机、T-03 worktree/对账/锁、T-04 权限闸门与预算熔断、T-05 编排器/适配器/无头 CLI；Worker-1 | 规格文档与基线 | 已通过：`bun test` 149 pass / 0 fail；Mock 六步流程与四颗疫苗有专项测试；`src/` 1443 行 ≤1500；提交 `9b2b504` 起，最终 `4822c42`（证据 `docs/reports/M4-verify.md`、`.handoff/runs/M1*.md`） | 缩小到可运行核心并记录失败证据，由 Coordinator 重排任务 | 见各任务条目与 `docs/specs/` |
+| M2 ✅ | V0.2 极简 TUI、实时 Token 统计、水位线自动归档、失败作业防重入锁；Worker-1 | M1 | 已通过：`tests/ui.test.ts`、`tests/cli.test.ts` 覆盖渲染、自动归档、锁展示、Token 持久化；PTY 交互未测（已记录） | 保留无头模式，TUI 降为最小可用视图 | `docs/specs/taiyi_bot_prd.md` §5 |
+| M3 ✅ | V0.3 多模型路由、`claude -p` / `codex` 可选 Worker 适配；Worker-1 | M1 | 已通过：角色模型配置与 Claude/Codex 适配器单测（注入假命令，不触网）；真实 CLI 未实跑（已记录） | 标记为后续迭代 | `docs/specs/taiyi_bot_architecture.md` §2.2 |
+| M4 ✅ | 独立只读核验（Worker-2）与修复闭环 | M1–M3 首次提交 | 已通过：第八轮独立只读核验无阻塞/重要发现，报告 `docs/reports/M4-verify.md` | Coordinator 记录冲突与遗留风险 | 验收报告 `docs/reports/M4-verify.md` |
 
 ## 项目完成条件
 
-- 上述 M1–M3 验收项均有命令输出或测试证据，且写入 `PROGRESS.md` 交接摘要与验证证据；M4 核验通过。
-- 依赖与运行说明写入 README；核心代码 ≤1,500 行；`bun test` 从干净检出可复跑。
-- 推送与合并等对外动作以本次任务明确授权为限（"有成功后，及时提交"）；发布、部署或删除类动作仍需额外授权。
+- 上述 M1–M3 验收项均有命令输出或测试证据，且写入 `PROGRESS.md` 交接摘要与验证证据；M4 核验通过。— 已满足
+- 依赖与运行说明写入 README；核心代码 ≤1,500 行；`bun test` 从干净检出可复跑。— 已满足（1443 行，149 测试）
+- 推送与合并等对外动作以本次任务明确授权为限（"有成功后，及时提交"）；发布、部署或删除类动作仍需额外授权。— 代码已提交并推送到 `main`
+
+## 遗留与后续（非本期阻塞）
+
+- 真实 `pi`/`claude`/`codex` CLI 端到端实跑与 TUI 真实 PTY 键序列测试（环境未预装，按约束不触网）。
+- 规格差距：S9 孤立小改动直连模式、`decisions/DEC-XX.md` 验收标准变更留痕；S10 Coordinator 运行时模型路由；只读工具路径边界与 OS 级只读沙箱。
+- 闸门为保守默认 HIGH 策略（`npm`/`pip`/`tar` 非列表/`make`/`tsc` 等需人工审批），`verificationCommand` 须为单一简单命令（含 `&&` 等复合语法需审批）；详见 README。
 
 ## 关键决定与历史索引
 
 - 2026-12-31 · 基线：PRD v0.1、架构、文档治理三份规格入库 `docs/specs/`。
 - 2026-12-31 · 技术栈：TypeScript + Bun，运行零第三方重依赖，Pi 以可注入适配器封装，默认测试走 MockAdapter。
+- 2026-12-31 · 闸门策略：放弃逐 flag 白名单，改为 shell 语法预检 + 默认 HIGH + 极窄只读白名单 + 可信 PATH + 测试运行器配置全树检测（`72ca152`、`8e3d360`、`33e3602`、`4822c42`）。
+- 2026-12-31 · 八轮独立只读核验记录与证据：`docs/reports/M4-verify.md`；实现与修复报告：`.handoff/runs/M1*.md`。

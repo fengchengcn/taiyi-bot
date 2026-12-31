@@ -28,6 +28,7 @@ const HELP = `taiyi-bot — 文档驱动的极简多 Agent 并发编排器
   archive   归档压缩当前阶段到 docs/archive/phase-N.md
   approve-medium  阶段末批量审批中危操作（--approval allow 或交互确认）
   tui       启动单屏极简 TUI（非 TTY 时打印一次快照）
+  ui        启动本地 Web UI（仅本机 127.0.0.1，默认端口 4173，--port 指定）
   help      显示本帮助
 通用选项: --dir, -C <path>  --json
 run 选项: --mock  --script <file>（MockAdapter JSON 脚本）  --adapter <pi|mock|claude|codex>  --model <id>
@@ -43,7 +44,7 @@ export function parseArgs(argv: string[]): ParsedArgs { const flags: Record<stri
     if (a === '--resume') { flags.resume = true; continue; }
     if (a === '--mock') { flags.mock = true; continue; }
     if (a === '--json') { flags.json = true; continue; }
-    if (a === '--dir' || a === '-C' || ['--command','--write','--content','--keep-constraints','--verify','--script', '--adapter', '--model', '--max-concurrency', '--approval', '--phase', '--summary'].includes(a)) { const v = argv[i + 1]; if (v === undefined) throw new Error(`选项 ${a} 缺少值`);
+    if (a === '--dir' || a === '-C' || ['--command','--write','--content','--keep-constraints','--verify','--script', '--adapter', '--model', '--max-concurrency', '--approval', '--phase', '--summary', '--port'].includes(a)) { const v = argv[i + 1]; if (v === undefined) throw new Error(`选项 ${a} 缺少值`);
       i++; if (a === '--dir' || a === '-C') dir = path.resolve(v); else flags[a.slice(2)] = v; continue; }
     if (a === '--task') { const v = argv[i + 1]; if (v === undefined) throw new Error('选项 --task 缺少值');
       i++; const prev = Array.isArray(flags.task) ? flags.task : [];
@@ -336,6 +337,7 @@ export async function main(argv: string[]): Promise<number> { let parsed: Parsed
       case 'archive': return cmdArchive(dir, flags);
       case 'approve-medium': return await cmdApproveMedium(dir, typeof flags.approval === 'string' ? flags.approval : 'interactive', !!process.stdin.isTTY);
       case 'tui': return await cmdTui(dir, flags);
+      case 'ui': return await (await import('../ui/server.ts')).runWebUi({ dir, port: typeof flags.port === 'string' ? Number(flags.port) : undefined });
       default: console.error(`未知命令：${command}\n\n${HELP}`); return 1; }
   } catch (err) { console.error(`错误：${(err as Error).message}`); return 1; } }
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

@@ -59,3 +59,12 @@
 - [ ] T-10.5 · Claude/Codex fail-closed 收尾：拒绝信息、CLI 退出码 3、runFlow 端到端回归；不实现真实审批通道 · allowed=src/**,tests/**,docs/** · verify=bun test
 
 [已观测] 五个子项已实现并在本 worktree 验证：1,995 / 2,000 行（DEC-01 上限未动），`bun test` 168 通过 0 失败 1 跳过（opt-in live）、`bunx tsc --noEmit` 与 `bun run lines` 通过；勾选待独立复验后由复验者执行（同 T-09 约定）。真实工具回环因提供方网关不返回结构化 tool_calls 保留 [待验证]（证据 `.handoff/runs/T-10-live-pi.md`）。
+
+## Web UI 交付（2026-12-31 · 分支 `fengchengcn/web-ui`）
+
+[交付报告](docs/reports/web-ui-delivery.md) · [行数与范围决策 DEC-02](decisions/DEC-02.md) · [运行报告](.handoff/runs/web-ui-delivery.md) · [截图](docs/reports/ui-screenshots/)
+
+- [已观测] 交付本地 Web UI（`ui/server.ts` + `ui/project.ts` + `ui/session.ts` + `ui/runner.ts` + `ui/web/`）：项目概览、任务面板与详情抽屉、运行流程（Mock/真实适配器、SSE 实时日志、停止、verify/archive/recover/direct/triage）、审批中心（高危逐次允许/拒绝 + Diff 预览、中危批量确认）、交接与进度（`PROGRESS.md` 受控编辑、`plan.md` 预览、归档预览）、设置（`.taiyi-bot.json` 校验保存、适配器状态）；空白项目一键初始化、深浅主题、响应式、Toast、危险操作确认、快捷键与帮助。
+- [已观测] 启动：`bun run src/index.ts --dir <项目> ui [--port 4173]` 或 `bun run ui/server.ts --dir <项目> [--port 4173]`；仅监听 `127.0.0.1`；`src/` 1,997 / 2,000 行（仅 `src/index.ts` 净增 2 行，DEC-01 未改），`ui/` 独立于红线（DEC-02）。
+- [已观测] 验证：`bun test` 188 通过 / 0 失败 / 1 跳过（opt-in live Pi）、`bunx tsc --noEmit` 通过、`bun run lines` 1,997 行；无头 Chrome 六页 DOM 冒烟通过；CDP 真实交互 15 项通过（含 Mock 流程、高危审批允许、编辑保存、设置保存、SSE 实时连接）；截图见 `docs/reports/ui-screenshots/`。
+- [待验证] 真实 Pi 模型会话端到端工具回环（沿用 T-10 遗留：本机网关不返回结构化 tool_calls）；审批/作业为进程内内存态，服务重启后清空。

@@ -1,6 +1,6 @@
 # taiyi-bot
 
-文档驱动的极简多 Agent 并发编排器（本地 CLI / 单屏 TUI）。
+文档驱动的极简多 Agent 并发编排器（本地 CLI / 单屏 TUI / 本地 Web UI）。
 
 核心原则：**文档即是记忆，文档也是指令**。`plan.md` 与 `PROGRESS.md` 是唯一真相源，确定性代码负责状态机、权限闸门、预算与熔断，无状态 Worker 在独立 `git worktree` 中实施，LLM 只在关键决策点发声。
 
@@ -47,6 +47,10 @@ taiyi-bot --dir /path/to/project archive --phase "Phase 1" --summary "基础框�
 
 # 8. 单屏 TUI（非 TTY 下打印一次快照）
 taiyi-bot --dir /path/to/project tui --mock
+
+# 9. 本地 Web UI（推荐普通用户；默认 http://127.0.0.1:4173，Ctrl+C 停止）
+bun run src/index.ts --dir /path/to/project ui
+# 或独立启动：bun run ui/server.ts --dir /path/to/project --port 4180
 ```
 
 ### 命令一览
@@ -64,6 +68,7 @@ taiyi-bot --dir /path/to/project tui --mock
 | `archive` | 归档到 `docs/archive/phase-N.md` 并精简 PROGRESS，保留仍用于依赖及历史核验的任务记录。可用 `--keep-constraints 1,3` 或 `none` 记录约束审视结果 |
 | `approve-medium` | 阶段末批量审批待处理中危操作：`--approval allow` 批量批准，交互终端逐项确认；TUI 中为 `/approve` |
 | `tui` | 启动单屏极简 TUI（纯键盘；非 TTY 打印快照） |
+| `ui` | 启动本地 Web UI（仅绑定 `127.0.0.1`，默认端口 4173，支持 `--port`；空白项目可一键初始化） |
 
 `run --mock` 的 `--script` 为确定性 Mock 脚本，例如：
 
@@ -94,10 +99,18 @@ templates/
 ├── .worktreeinclude      # Worktree 引导清单示例（软链/拷贝未追踪配置与依赖）
 ├── setup.local.sh        # 新 Worktree 环境初始化脚本示例
 └── init.sh               # 基线验证脚本示例
+ui/                       # 本地 Web UI（独立于 src/ 行数红线，见 DEC-02）
+├── server.ts             # 仅监听 127.0.0.1 的 Bun 服务：REST + SSE + 静态资源
+├── project.ts            # 只读数据投影、PROGRESS 受控写入、设置校验、中危审计
+├── session.ts            # 作业会话与高危审批队列（并发安全，内存态）
+├── runner.ts             # 作业预检与执行（复用六步状态机/闸门/事务）
+└── web/                  # 无构建前端：index.html / styles.css / js/（零外部 CDN）
 tests/                    # bun:test 自动化测试（不计入 src 代码红线）
+├── web-ui.test.ts        # Web UI API、安全边界、审批、SSE、工具动作
+└── web-ui-frontend.test.ts # 前端纯逻辑、离线打包与本机 Chrome 无头页面冒烟
 ```
 
-- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 2,000，`bun run lines` 超限时返回非零状态。当前实测 1,983 行。依据 [DEC-01](decisions/DEC-01.md)。
+- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 2,000，`bun run lines` 超限时返回非零状态。当前实测 1,997 行。依据 [DEC-01](decisions/DEC-01.md)。
 - **单一真相源**：状态全部存于 Git 可追踪的 Markdown，无外部数据库。
 - **单写者**：Worker 在授权路径内修改 worktree，通过工具桥提交运行摘要。编排器生成证据报告，项目级锁与写前事务协调 `plan.md` / `PROGRESS.md` / 归档写入。
 - **六步状态机**：定位（Locate）→ 对账（Reconcile）→ 计划（Plan）→ 并发实施（Execute）→ 证据验收（Verify）→ 交接归档（Handoff & Archive）。定位与对账由确定性代码完成，冷启动上下文包严格 ≤ 2,500 Tokens（读取侧 `readFirstNLines(100)` 硬截断）。
@@ -148,6 +161,54 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 - 只读核验者：默认 `DeterministicVerifier('Coordinator')`，写代码者不得自盖验收章；自定义 `ReadOnlyVerifier` 可注入，冲突结论并列双方出处置为 `冲突阻塞`。
 - Worktree 中的改动保留在 `.handoff/worktrees/T-XX` 供人工审阅/合并，不会自动提交或发布。
 
+## Web UI（本地可视化控制台）
+
+面向普通用户的现代本地界面：一个仅监听回环地址的 Bun 单体服务 + 无构建静态前端（原生 ES Modules、内联 SVG 图标、系统字体，零 CDN/在线资源，离线可用）。默认端口 `4173`，支持 `--port`。
+
+```bash
+# 方式一：CLI 入口（推荐）
+bun run src/index.ts --dir /path/to/project ui                 # http://127.0.0.1:4173
+bun run src/index.ts --dir /path/to/project ui --port 4180
+
+# 方式二：独立服务入口
+bun run ui/server.ts --dir /path/to/project --port 4180
+```
+
+启动后终端打印可点击地址 `http://127.0.0.1:4173`；仅绑定 `127.0.0.1`，不会暴露到局域网。空白项目打开首页会看到引导卡片，可一键 `init`（只生成模板与 Git 仓库，不会自动提交初始基线）。界面支持深色/浅色主题、响应式桌面/窄屏、Toast 通知、危险操作二次确认与帮助/快捷键弹窗（`1`–`6` 切换页面、`?` 帮助、`r` 刷新、`d` 切换主题、`/` 聚焦任务搜索、`Esc` 关闭浮层）。
+
+### 页面与能力
+
+| 页面 | 能力 |
+| :--- | :--- |
+| 项目概览 | 项目名、Git 分支/Commit/未提交改动、`PROGRESS.md` 水位进度条、任务统计与状态分布、Token/费用（明确区分「估算 · 按定价表」与「提供方上报」）、活跃 Worker/PID 锁、最近验证证据、终止谓词、下一步与只读分诊建议 |
+| 任务面板 | 按状态筛选 + 关键词搜索；点击任务打开详情抽屉：任务信封（允许/禁止路径、验收命令、预算、回滚、依赖、批次）、证据文件内容与验收记录、Worktree 变更与锁；含空态/加载态/错误态 |
+| 运行流程 | 启动六步流程：Mock 模式自动生成演示脚本（离线、不触网），或选择 Pi / Claude / Codex 真实适配器；SSE 实时流式显示六步阶段、Worker 日志、工具调用与 Token；支持停止取消、查看结果/失败原因；内置项目验证、单任务验证、归档、恢复、直连只读与单文件写入、只读分诊 |
+| 审批中心 | 高危工具请求自动弹出审批窗口并可列队等待：展示请求任务、工具/命令、路径范围与 Worktree Diff 预览；支持「允许一次」/「拒绝」并填写原因（原因回传 Worker）；中危操作提供阶段末批量确认入口；保留已处理记录 |
+| 交接与进度 | 可视化编辑 `PROGRESS.md` 交接四问、活跃项、证据 FIFO、约束、归档索引；保存仍经 `writer.ts` 校验与文档事务，遵守五槽位/100 行红线/证据溯源；只读展示 `plan.md` 预览与原始 Markdown、归档文件预览 |
+| 设置 | 编辑 `.taiyi-bot.json` 的并发、Coordinator/Worker 适配器与模型、预算、价格表并校验保存；只读展示 Mock、Pi、Claude、Codex、执行沙箱与提供方环境变量探测状态 |
+
+### 截图（真实临时项目经 Mock 运行生成）
+
+| 项目概览 | 深色主题 |
+| :--- | :--- |
+| ![项目概览](docs/reports/ui-screenshots/overview.png) | ![深色主题](docs/reports/ui-screenshots/overview-dark.png) |
+| **任务详情抽屉** | **审批中心** |
+| ![任务详情抽屉](docs/reports/ui-screenshots/tasks-drawer.png) | ![审批中心](docs/reports/ui-screenshots/approvals.png) |
+| **高危审批弹窗** | **交接与进度编辑** |
+| ![高危审批弹窗](docs/reports/ui-screenshots/approval-modal.png) | ![交接与进度](docs/reports/ui-screenshots/progress.png) |
+| **设置与适配器状态** | |
+| ![设置](docs/reports/ui-screenshots/settings.png) | |
+
+### 安全边界与并发
+
+- **仅本机回环**：服务固定绑定 `127.0.0.1`，拒绝非回环 `Host`；所有写操作必须携带同源 `X-Taiyi-UI: 1` 请求头并校验 `Origin`，不返回 CORS 允许头，防跨站请求；静态资源走白名单并带严格 CSP（`default-src 'self'`），无外部 CDN/在线字体。
+- **无任意文件读写/命令执行接口**：只读投影仅限 `plan.md`、`PROGRESS.md`、`.handoff/runs/`、`docs/archive/phase-N.md` 与固定配置文件；证据/报告读取限制在 `.handoff/runs/` 内，经 `realTarget` 防符号链接越界并限制大小；所有路径参数与任务 ID 严格校验。
+- **复用既有闸门与事务**：运行、验证、直连与归档全部复用 `src/` 的六步状态机、`Gate` 权限闸门、macOS 沙箱、预算/熔断与文档 writer/事务。高危命令与模型会话挂起等待审批（等待期间任务预算暂停计时），拒绝原因回传 Worker；审批「允许一次」仅对本次请求生效。
+- **危险操作显式标注**：直连写入仅允许项目内单个普通文件，拒绝绝对路径、通配、`..` 以及 `plan.md` / `PROGRESS.md` / `.handoff/` / `decisions/` / `.git/` 控制面路径；需要项目锁、弹出二次确认（需勾选确认项）并写入审计 `.handoff/runs/direct-*.jsonl`；高危写入一律拒绝。
+- **并发安全**：同一项目同一时间仅允许一个运行中的六步流程；项目锁与任务锁阻止文档/归档/直连写入并发冲突；审批 ID 只能处理一次，作业取消会同步取消其待审批请求并释放锁。
+- **状态仍只在仓库**：作业与待审批队列仅保存在服务进程内存中，不另建数据库；服务重启后作业/待审批记录清空，已批准中危审计仍持久化在 `.handoff/audits/`。
+- **行数红线**：`src/` 仅 `src/index.ts` 增加 `ui` 子命令与 `--port` 参数（净增 2 行）；Web 服务与前端位于 `ui/`，不计入 DEC-01 的 `src/` 红线，见 [DEC-02](decisions/DEC-02.md)。
+
 ## TUI（V0.2）
 
 单屏布局，纯键盘驱动：
@@ -193,7 +254,11 @@ tests/                    # bun:test 自动化测试（不计入 src 代码红�
 bun test
 ```
 
-测试覆盖解析、文档事务、工作树闸门、快照与依赖交付、Pi RPC 协议、预算与取消、真实 PTY 审批队列。最新执行结果见 [整改报告](docs/reports/codex-remediation.md)。
+测试覆盖解析、文档事务、工作树闸门、快照与依赖交付、Pi RPC 协议、预算与取消、真实 PTY 审批队列，以及 Web UI：
+- `tests/web-ui.test.ts`：API 投影、受控文档写入校验、设置校验、空白项目初始化、Mock 六步流程、高危审批允许/拒绝/取消、中危批量审批、直连只读/写入与审计、恢复、SSE 与安全边界。
+- `tests/web-ui-frontend.test.ts`：前端纯逻辑（筛选/搜索、Mock 自动脚本、设置表单校验、格式化与水位）、图标完整性与零外部链接检查、Bun 离线打包、本机 Chrome 无头页面对六个页面的真实渲染冒烟（未安装 Chrome 时自动跳过浏览器部分）。
+
+最新执行结果见 [整改报告](docs/reports/codex-remediation.md) 与 [Web UI 交付报告](docs/reports/web-ui-delivery.md)。
 
 ## 设计决定与已知限制
 

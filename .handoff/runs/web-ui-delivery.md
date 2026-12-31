@@ -1,0 +1,22 @@
+# Run Report: Web UI 交付
+
+- **出处（Provenance）**：Orca dispatched Worker（task_e622f6108095） / 2026-12-31 / 分支 `fengchengcn/web-ui` 基于 `8345580` / `.handoff/runs/web-ui-delivery.md`
+- **执行状态**：已完成（本地提交，未 push / 未合并 `main`）
+- **核验者（只读复核）**：待独立复验（Coordinator / 未参与实现）
+- **验收结论**：[已观测] 自动化与浏览器交互验证通过；待独立复验后勾选/合并
+- **实际改动**：
+  - 新增 `ui/server.ts`、`ui/project.ts`、`ui/session.ts`、`ui/runner.ts` 与 `ui/web/`（无构建前端六页面、深浅主题、响应式、内联 SVG 图标、SSE、审批弹窗、危险操作确认）；
+  - 修改 `src/index.ts`：新增 `ui` 子命令、`--port` 参数与帮助行（1,995 → 1,997 行，未改 DEC-01 红线）；
+  - 修改 `tsconfig.json` include 增加 `ui`；新增 `tests/web-ui.test.ts`、`tests/web-ui-frontend.test.ts`；
+  - 新增 `decisions/DEC-02.md`、`docs/reports/web-ui-delivery.md`、`docs/reports/ui-screenshots/`；更新 `README.md`、`plan.md`、`PROGRESS.md`。
+- **验证命令与关键输出**：
+  - 命令：`bun test` → `188 pass / 1 skip / 0 fail`，2082 expect()，12 files，35.31s（skip 为 `TAIYI_LIVE_PI` opt-in）
+  - 命令：`bunx tsc --noEmit` → 退出码 0
+  - 命令：`bun run lines` → `1997 total`（≤ 2,000）
+  - 命令：`bun build ui/web/js/app.js --target=browser` → 打包成功（测试内使用 `Bun.build`）
+  - 命令：`bun run src/index.ts --dir /tmp/taiyi-ui-demo ui --port 4190` → 打印 `http://127.0.0.1:4190`，`/api/health` 返回 `ok:true`，SIGTERM 后干净退出
+  - 无头 Chrome 六路由 DOM 冒烟通过；CDP 交互 15 项通过（Mock 六步 2/2 通过、高危审批允许一次、交接/约束编辑落盘、设置保存、SSE 实时连接）；390px 移动视口无横向溢出
+- **未测范围与遗留风险**：
+  - 真实 Pi 模型会话端到端工具回环（沿用 T-10 遗留：本机网关不返回结构化 tool_calls）；Claude/Codex 仍 fail-closed
+  - 审批队列与作业历史仅进程内内存态，服务重启/强杀后清空（可能残留 PID 锁，需 recover 复查）
+  - 交付仓库 `plan.md` 既有 `T-10.1`–`T-10.5` 被核心解析器识别为重复 `T-10`（既有问题，Web UI 如实显示计划校验错误）

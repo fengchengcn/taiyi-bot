@@ -52,7 +52,7 @@ export function lexCommand(input: string): { segments: LexSegment[]; error?: str
     if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: cur }); pendingRedirect = null; } else tokens.push(cur); cur = ''; inToken = false; };
   const flushSegment = () => { flushToken(); if (pendingRedirect) { redirects.push({ op: pendingRedirect, target: '' }); pendingRedirect = null; }
     if (tokens.length || redirects.length) { segments.push({ tokens, redirects, pipeIn: pipeNext }); tokens = []; redirects = []; }
-    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i]; if (quote) { if (c === '\\' && quote === '"' && i + 1 < input.length) cur += input[++i]; else if (c === quote) quote = null; else cur += c; continue; }
+    pipeNext = false; }; for (let i = 0; i < input.length; i++) { const c = input[i]; if (quote) { if (quote === '"' && c === '\\' && i + 1 < input.length) { const nxt = input[i + 1]; if (nxt === '$' || nxt === '`' || nxt === '"' || nxt === '\\' || nxt === '\n') { cur += nxt; i++; continue; } cur += '\\'; continue; } if (c === quote) quote = null; else cur += c; continue; }
     if (c === "'" || c === '"') { quote = c; inToken = true; continue; }
     if (c === '\\' && i + 1 < input.length) { cur += input[++i]; inToken = true; continue; }
     if (c === ' ' || c === '\t' || c === '\r') { flushToken(); continue; }
@@ -168,7 +168,7 @@ function findPackageTestConfig(worktree: string, keys: string[]): string | null 
     for (const e of entries) { if (e.name === '.git') continue; const p = path.join(dir, e.name);
       if (e.isDirectory()) { if (!e.isSymbolicLink()) stack.push(p); continue; }
       if (e.name !== 'package.json') continue;
-      try { const j = JSON.parse(fs.readFileSync(p, 'utf8')); if (j && typeof j === 'object' && keys.some((k) => k in j)) return path.relative(worktree, p); } catch { /* ignore invalid */ } } }
+      try { const j = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); if (j && typeof j === 'object' && keys.some((k) => k in j)) return path.relative(worktree, p); } catch { return path.relative(worktree, p); } } }
   return null; }
 function evalTestRunner(name: string, args: string[], ctx: GateContext): CmdEval {
   const high = (reason: string): CmdEval => ({ risk: 'high', reason, writes: [] });
@@ -240,10 +240,6 @@ function evalTokens(tokens: string[], ctx: GateContext): CmdEval {
     if (args.length === 1 && /^(--version|-v|--help|-h)$/.test(first)) return low('bun 版本/帮助查询');
     return high('bun 默认 HIGH（仅 bun test 经白名单与配置检查放行）'); }
   if (['pytest', 'vitest', 'jest'].includes(name)) return evalTestRunner(name, args, ctx);
-  if (['npm', 'yarn', 'pnpm'].includes(name)) { const ro = ['ls', 'list', 'view', 'info', 'show', 'outdated', '--version', '-v', '--help', '-h'].includes(first);
-    return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
-  if (['pip', 'pip3'].includes(name)) { const ro = ['list', 'show', 'freeze', 'check', '--version', '-V', '--help', '-h'].includes(first);
-    return ro ? low(`${name} ${first} 只读查询`) : high(`${name} ${first || '(空)'} 默认 HIGH（仅只读子命令允许）`); }
   if (['cp', 'mv'].includes(name)) return evalFileOp(name, args, ctx);
   if (['touch', 'mkdir', 'tee'].includes(name)) return evalWrites(`产生可回滚改动：${name}`, args, ctx);
   if (CLOUD_CMDS.has(name)) return high(`部署/云资源操作：${name}`);
@@ -281,11 +277,12 @@ export function evaluateToolCall(call: ToolCall, ctx: GateContext): GateDecision
   if (['read_file', 'list_dir', 'glob', 'grep', 'search', 'read'].includes(tool)) return dec('low', `只读工具 ${call.tool}`, String(args.path ?? args.pattern ?? ''));
   return dec('high', `未知工具 ${call.tool}（无法判定按高危）`, JSON.stringify(args)); }
 export function approvalPrompt(req: ApprovalRequest): string { return `[闸门] ${req.taskId ?? 'Worker'} 请求执行 ${req.tool}${req.decision.normalized ? ' ' + req.decision.normalized : ''}（${req.decision.reason}），[y] 允许 / [n] 拒绝 / [d] 查看 Diff`; }
-const TRUSTED_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
+const TRUSTED_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin', path.dirname(process.execPath)].filter((d, i, a) => d && a.indexOf(d) === i);
 const SAFE_ENV_KEYS = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'TERM'];
 function cleanEnv(): Record<string, string> { const env: Record<string, string> = { PATH: TRUSTED_DIRS.join(':') };
   for (const k of SAFE_ENV_KEYS) if (process.env[k] !== undefined) env[k] = process.env[k]!; return env; }
 function resolveTrustedExe(name: string): string | null { if (!name || name.includes('/') || name.includes('\\')) return null;
+  if (name === 'bun') { try { const st = fs.statSync(process.execPath); if (st.isFile() && (st.mode & 0o111)) return process.execPath; } catch { /* fall through */ } }
   for (const d of TRUSTED_DIRS) { const p = path.join(d, name); try { const st = fs.statSync(p); if (st.isFile() && (st.mode & 0o111)) return p; } catch { /* next */ } }
   return null; }
 export async function defaultExecutor(call: ToolCall, ctx: GateContext, timeoutMs = 60_000): Promise<ToolResult> { const args = call.args ?? {}, tool = call.tool.toLowerCase();

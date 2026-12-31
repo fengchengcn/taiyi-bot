@@ -790,6 +790,17 @@ describe('R2 fixes: adapter timeout/abort and medium audit merge', () => {
   });
 });
 
+describe('R7 verification runtime', () => {
+  test('R7-I1 runFlow verification `bun --version` executes through trusted runtime path and verifies', async () => {
+    initRepo({ 'plan.md': makePlan([T('T-01', 'bun 验证', 'allowed=src/a.txt · verify=bun --version')]), 'PROGRESS.md': EMPTY_PROGRESS });
+    const res = await runFlow(dir, { adapter: new MockAdapter() });
+    expect(res.ok).toBe(true);
+    expect(res.outcomes[0].verified).toBe(true);
+    expect(res.outcomes[0].verification?.code).toBe(0);
+    expect(res.outcomes[0].verification?.stdout).toMatch(/^\d+\.\d+\.\d+/);
+  });
+});
+
 describe('watermark auto archive on handoff', () => {
   test('red-line PROGRESS triggers archivePhase then slim rewrite', async () => {
     const n = 90;

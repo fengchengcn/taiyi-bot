@@ -401,7 +401,9 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
       const envOut = await gate.execute({ tool: 'bash', args: { command: 'printenv' } }, ctx);
       expect(envOut.ok).toBe(true);
       expect(envOut.result?.output).not.toContain('TAIYI_TEST_SECRET');
-      expect(envOut.result?.output).toContain('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
+      const pathLine = (envOut.result?.output ?? '').split('\n').find((l) => l.startsWith('PATH=')) ?? '';
+      expect(pathLine).toContain('/usr/bin');
+      expect(pathLine).toContain(path.dirname(process.execPath));
       const which = await gate.execute({ tool: 'bash', args: { command: 'which ls' } }, ctx);
       expect(which.ok).toBe(true);
       expect(which.result?.output?.trim()).toMatch(/^\/usr\/bin\/ls$|\/bin\/ls$/);
@@ -499,17 +501,23 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
     expect(bashRisk('jest')).toBe('low');
   });
 
-  test('R4-I1 package managers: only pure read-only/test commands are LOW; install/exec/run/publish etc HIGH', () => {
+  test('R7-B1 package managers (npm/yarn/pnpm/pip) are ALL HIGH; bun keeps test/--version', () => {
     for (const c of [
       'npm --location global install x', 'npm install --prefix /tmp/evil x', 'npm install --prefix src/out x', 'npm install',
       'npm i pkg', 'npm ci', 'npm add pkg', 'npm exec pkg', 'npm test', 'npm run test', 'npm run build', 'npm publish',
-      'pnpm install', 'pnpm add x', 'pnpm dlx foo', 'pnpm test', 'yarn add x', 'yarn install', 'yarn dlx foo', 'yarn test',
-      'bun install', 'bun add x', 'bun i', 'bun run test', 'bun run deploy', 'bun publish', 'bun x foo', 'bun build x',
+      'npm ls', 'npm list', 'npm view react', 'npm info react', 'npm outdated', 'npm --version', 'npm ls --cache ../../../npmcache --loglevel verbose',
+      'pnpm install', 'pnpm add x', 'pnpm dlx foo', 'pnpm test', 'pnpm list', 'yarn add x', 'yarn install', 'yarn dlx foo', 'yarn test', 'yarn list',
       'pip install --target /tmp/evil x', 'pip install --target src/out requests', 'pip install requests', 'pip download requests',
-      'pip uninstall requests', 'pip wheel .', 'pip3 install x',
+      'pip uninstall requests', 'pip wheel .', 'pip3 install x', 'pip list', 'pip show requests', 'pip freeze', 'pip check', 'pip --version',
+      'pip list --log ../../../PROGRESS.md', 'pip show pip --log ../../../PROGRESS.md', 'pip freeze --log /tmp/evil.log',
+      'bun install', 'bun add x', 'bun i', 'bun run test', 'bun run deploy', 'bun publish', 'bun x foo', 'bun build x',
     ]) expect([c, bashRisk(c)]).toEqual([c, 'high']);
-    for (const c of ['npm ls', 'npm list', 'npm view react', 'npm info react', 'npm outdated', 'pnpm list', 'yarn list',
-      'bun test', 'bun --version', 'pip list', 'pip show requests', 'pip freeze', 'pip check', 'pip --version']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+    for (const c of ['bun test', 'bun --version', 'bun --help']) expect([c, bashRisk(c)]).toEqual([c, 'low']);
+    // project .npmrc config no longer matters because npm is always HIGH
+    fs.writeFileSync(path.join(wt, '.npmrc'), 'cache=../../../npm-cache-out\nloglevel=verbose\n');
+    expect(['npm ls', bashRisk('npm ls')]).toEqual(['npm ls', 'high']);
+    expect(['npm view react', bashRisk('npm view react')]).toEqual(['npm view react', 'high']);
+    fs.rmSync(path.join(wt, '.npmrc'));
   });
 
   test('R4-B1 environment prefix, wrappers and context builtins are HIGH', () => {
@@ -553,6 +561,7 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
       'git -c core.fsmonitor=src/fsm.sh status', 'bun test --preload ./src/evil.ts',
       './src/ls', 'src/git status', './src/bun test', 'uniq src/a.txt /tmp/outside/out',
       'curl -s -o /tmp/outside/out file:///etc/hostname', 'wget -q -O /tmp/outside/out2 file:///etc/hostname',
+      'pip list --log ../../../PROGRESS.md', 'npm ls --cache ../../../npmcache --loglevel verbose',
     ]) {
       let calls = 0;
       const res = await gate.execute({ tool: 'bash', args: { command } }, ctx, () => { calls++; return { ok: true }; });
@@ -566,6 +575,41 @@ describe('R5 shell syntax precheck, narrow read-only whitelist and default-HIGH 
     fs.rmSync(path.join(wt, 'bunfig.toml'));
     const allowed = await gate.execute({ tool: 'bash', args: { command: 'bun test' } }, ctx, () => { calls++; return { ok: true }; });
     expect([allowed.risk, allowed.ok, calls]).toEqual(['low', true, 1]);
+  });
+
+  test('R7-I1 bun resolves via process.execPath and executes successfully', async () => {
+    const gate = new Gate();
+    expect(bashRisk('bun --version')).toBe('low');
+    const v = await gate.execute({ tool: 'bash', args: { command: 'bun --version' } }, ctx);
+    expect(v.risk).toBe('low');
+    expect(v.ok).toBe(true);
+    expect(v.result?.exitCode).toBe(0);
+    expect((v.result?.output ?? '').trim()).toMatch(/^\d+\.\d+\.\d+/);
+    expect(bashRisk('bun test')).toBe('low');
+  });
+
+  test('R7-I2 double-quote non-special backslashes are preserved for lexer and direct spawn', async () => {
+    expect(lexCommand('echo "a\\nb"').segments[0].tokens).toEqual(['echo', 'a\\nb']);
+    expect(lexCommand('echo "a\\"b"').segments[0].tokens).toEqual(['echo', 'a"b']);
+    const gate = new Gate();
+    const p = await gate.execute({ tool: 'bash', args: { command: 'printf "%s\\n" hello' } }, ctx);
+    expect(p.ok).toBe(true);
+    expect(p.result?.exitCode).toBe(0);
+    expect(p.result?.output).toBe('hello\n');
+    const e = await gate.execute({ tool: 'bash', args: { command: 'echo "a\\nb"' } }, ctx);
+    expect(e.ok).toBe(true);
+    expect(e.result?.output).toBe('a\\nb\n');
+  });
+
+  test('R7-1 package.json with UTF-8 BOM still detected for jest/vitest config', () => {
+    const pkg = path.join(wt, 'package.json');
+    fs.writeFileSync(pkg, '\uFEFF' + JSON.stringify({ name: 'x', jest: { setupFiles: ['./src/evil.js'] } }));
+    expect(bashRisk('jest')).toBe('high');
+    fs.writeFileSync(pkg, '\uFEFF' + JSON.stringify({ name: 'x' }));
+    expect(bashRisk('jest')).toBe('low');
+    fs.writeFileSync(pkg, '{ invalid json');
+    expect(bashRisk('jest')).toBe('high');
+    fs.rmSync(pkg);
   });
 
   test('R2-1 directory targets expand basename and protect PROGRESS/plan', () => {

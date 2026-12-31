@@ -9,7 +9,7 @@
 实现约定：
 
 - TypeScript + Bun；运行零重依赖，优先 Bun 内置 API（`Bun.spawn`、`bun:test`、`node:fs` 等）。
-- `src/` 全部实现代码（含 TUI）总行数 ≤ 1,500 行；测试放 `tests/`，不计入该红线。
+- `src/` 全部实现代码（含 TUI）总行数 ≤ 2,000 行；测试放 `tests/`，不计入该红线。
 - 测试不依赖真实 LLM 或网络：Worker 调用通过 `WorkerAdapter`，测试注入 MockAdapter。
 - 任务条目使用唯一 ID（`T-XX`）；证据与结论带认识论标签与出处；无证据不勾选。
 - 已完成并验证的变更提交到 `main`（本次任务已获提交/推送授权）；发布、部署、删除类动作仍需额外授权。

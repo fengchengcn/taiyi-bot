@@ -97,7 +97,7 @@ templates/
 tests/                    # bun:test 自动化测试（不计入 src 代码红线）
 ```
 
-- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 1,500（当前约 1,443 行）。
+- **代码红线**：`src/` 全部 `.ts/.tsx` 原始 `wc -l` 总行数 ≤ 2,000，`bun run lines` 超限时返回非零状态。当前实测 1,983 行。依据 [DEC-01](decisions/DEC-01.md)。
 - **单一真相源**：状态全部存于 Git 可追踪的 Markdown，无外部数据库。
 - **单写者**：Worker 在授权路径内修改 worktree，通过工具桥提交运行摘要。编排器生成证据报告，项目级锁与写前事务协调 `plan.md` / `PROGRESS.md` / 归档写入。
 - **六步状态机**：定位（Locate）→ 对账（Reconcile）→ 计划（Plan）→ 并发实施（Execute）→ 证据验收（Verify）→ 交接归档（Handoff & Archive）。定位与对账由确定性代码完成，冷启动上下文包严格 ≤ 2,500 Tokens（读取侧 `readFirstNLines(100)` 硬截断）。
@@ -201,4 +201,4 @@ bun test
 - 阶段归档可精简交接和证据 FIFO，保留计划中的历史依赖指针。复杂前序补丁冲突会停住等待人工裁决。
 - `bun build --compile` 生成的程序可通过宿主环境的 `TAIYI_BUN_EXECUTABLE` 指定可信 Bun 绝对路径。正常运行使用真实 Bun 可执行文件。
 - 目前只有 macOS 沙箱后端。取消和超时回收在同一进程组内的子进程，未证明可回收主动脱离进程组的进程。Pi 的已授权模型会话由宿主上的可信 Pi 进程承载。
-- 本分支超过规格的 1,500 行上限。保留现有命令分类回归、执行隔离与恢复代码，具体行数和合并判定见 [整改报告](docs/reports/codex-remediation.md)。
+- 代码行数验收已满足。真实模型回合、提供方 Token 计量和进程隔离的剩余验证范围见 [整改报告](docs/reports/codex-remediation.md)。

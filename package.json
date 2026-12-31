@@ -10,7 +10,7 @@
     "start": "bun run src/index.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "lines": "find src -type f \\( -name '*.ts' -o -name '*.tsx' \\) -print0 | xargs -0 wc -l | tail -1"
+    "lines": "find src -type f \\( -name '*.ts' -o -name '*.tsx' \\) -exec wc -l {} + | awk '$NF != \"total\" { count += $1 } END { printf \"%8d total\\n\", count; if (count > 2000) { print \"src/ line limit exceeded: 2,000\" > \"/dev/stderr\"; exit 1 } }'"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",

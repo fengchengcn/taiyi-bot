@@ -8,14 +8,14 @@
 
 - 本期范围 — V0.1 核心闭环（文档状态机 + git worktree 并发调度 + Pi 适配 + 权限闸门 + 四颗疫苗 + 无头 CLI），并推进 V0.2 极简 TUI / 自动归档、V0.3 多模型路由与 Claude/Codex 适配。
 - 非目标 — 不做向量数据库、私有二进制状态库、拖拽工作流画布、跨机器分布式调度、重型容器编排、代码编辑器/Electron 壳。
-- 硬约束 — `src/` 总代码量 ≤ 1,500 行；单 Worker 冷启动上下文 ≤ 2,500 Tokens；Markdown 为唯一状态载体；高危操作（commit/push/删除/发布/付费调用）必须硬拦截并等待人工审批；测试不依赖真实 LLM/网络。
+- 硬约束 — `src/` 总代码量 ≤ 2,000 行（[DEC-01](decisions/DEC-01.md)）；单 Worker 冷启动上下文 ≤ 2,500 Tokens；Markdown 为唯一状态载体；高危操作（commit/push/删除/发布/付费调用）必须硬拦截并等待人工审批；测试不依赖真实 LLM/网络。
 - 基线 — 仓库仅有 README 与三份规格文档（commit 基线见 Git 历史）。
 
 ## 历史阶段与验收（90346ed 基线）
 
 | 编号 | 交付物与负责人 | 前置条件 | 验收条件与验证方法 | 未通过时 | 详细方案 |
 | --- | --- | --- | --- | --- | --- |
-| M1 ✅ | V0.1 核心闭环：T-01 脚手架、T-02 文档状态机、T-03 worktree/对账/锁、T-04 权限闸门与预算熔断、T-05 编排器/适配器/无头 CLI；Worker-1 | 规格文档与基线 | 已通过：`bun test` 149 pass / 0 fail；Mock 六步流程与四颗疫苗有专项测试；`src/` 1443 行 ≤1500；提交 `9b2b504` 起，最终 `4822c42`（证据 `docs/reports/M4-verify.md`、`.handoff/runs/M1*.md`） | 缩小到可运行核心并记录失败证据，由 Coordinator 重排任务 | 见各任务条目与 `docs/specs/` |
+| M1 ✅ | V0.1 核心闭环：T-01 脚手架、T-02 文档状态机、T-03 worktree/对账/锁、T-04 权限闸门与预算熔断、T-05 编排器/适配器/无头 CLI；Worker-1 | 规格文档与基线 | 已通过：`bun test` 149 pass / 0 fail；Mock 六步流程与四颗疫苗有专项测试；`src/` 1443 行，符合当时的 1,500 行上限；提交 `9b2b504` 起，最终 `4822c42`（证据 `docs/reports/M4-verify.md`、`.handoff/runs/M1*.md`） | 缩小到可运行核心并记录失败证据，由 Coordinator 重排任务 | 见各任务条目与 `docs/specs/` |
 | M2 ✅ | V0.2 极简 TUI、实时 Token 统计、水位线自动归档、失败作业防重入锁；Worker-1 | M1 | 已通过：`tests/ui.test.ts`、`tests/cli.test.ts` 覆盖渲染、自动归档、锁展示、Token 持久化；PTY 交互未测（已记录） | 保留无头模式，TUI 降为最小可用视图 | `docs/specs/taiyi_bot_prd.md` §5 |
 | M3 ✅ | V0.3 多模型路由、`claude -p` / `codex` 可选 Worker 适配；Worker-1 | M1 | 已通过：角色模型配置与 Claude/Codex 适配器单测（注入假命令，不触网）；真实 CLI 未实跑（已记录） | 标记为后续迭代 | `docs/specs/taiyi_bot_architecture.md` §2.2 |
 | M4 ✅ | 独立只读核验（Worker-2）与修复闭环 | M1–M3 首次提交 | 已通过：第八轮独立只读核验无阻塞/重要发现，报告 `docs/reports/M4-verify.md` | Coordinator 记录冲突与遗留风险 | 验收报告 `docs/reports/M4-verify.md` |
@@ -23,7 +23,7 @@
 ## 历史完成条件（当前审核分支复验见 T-09）
 
 - 上述 M1–M3 验收项均有命令输出或测试证据，且写入 `PROGRESS.md` 交接摘要与验证证据；M4 核验通过。— 已满足
-- 依赖与运行说明写入 README；核心代码 ≤1,500 行；`bun test` 从干净检出可复跑。— 已满足（1443 行，149 测试）
+- 依赖与运行说明写入 README；核心代码符合当时的 1,500 行上限；`bun test` 从干净检出可复跑。— 已满足（1443 行，149 测试）
 - 推送与合并等对外动作以本次任务明确授权为限（"有成功后，及时提交"）；发布、部署或删除类动作仍需额外授权。— 代码已提交并推送到 `main`
 
 ## 旧阶段遗留（当前实现状态见整改报告）
@@ -34,6 +34,7 @@
 
 ## 关键决定与历史索引
 
+- 2026-12-31 · Owner 采纳 [DEC-01](decisions/DEC-01.md)，`src/` 行数上限改为 2,000，保留已实现能力。
 - 2026-12-31 · 基线：PRD v0.1、架构、文档治理三份规格入库 `docs/specs/`。
 - 2026-12-31 · 技术栈：TypeScript + Bun，运行零第三方重依赖，Pi 以可注入适配器封装，默认测试走 MockAdapter。
 - 2026-12-31 · 闸门策略：放弃逐 flag 白名单，改为 shell 语法预检 + 默认 HIGH + 极窄只读白名单 + 可信 PATH + 测试运行器配置全树检测（`72ca152`、`8e3d360`、`33e3602`、`4822c42`）。
@@ -41,6 +42,8 @@
 
 ## 当前审核分支任务
 
-[整改与验证记录](docs/reports/codex-remediation.md)
+[整改与验证记录](docs/reports/codex-remediation.md) · [行数裁决后的复验输出](.handoff/runs/T-09-line-budget.md)
+
+[已观测] 裁决后复验通过。源码 1,983 / 2,000 行，Bun 测试 155 通过、0 失败，类型检查通过。T-09 待 Coordinator 最终合并评审。
 
 - [ ] T-09 · 审核整改与独立复验 · allowed=src/**,tests/**,README.md,docs/** · verify=bun test

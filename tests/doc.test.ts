@@ -22,7 +22,9 @@ const ev = (taskId = 'T-01', i = 0) => ({
 
 describe('doc parser', () => {
   test('templates initialize parseable plan and progress', () => {
-    const plan = parsePlan(defaultPlanTemplate('demo'));
+    const text = defaultPlanTemplate('demo');
+    expect(text).toContain('`src/` 总代码量 ≤ 2,000 行');
+    const plan = parsePlan(text);
     expect(plan.tasks.length).toBe(1);
     expect(plan.tasks[0].id).toBe('T-01');
     expect(plan.tasks[0].verify).toBe('test -f src/result.txt');
